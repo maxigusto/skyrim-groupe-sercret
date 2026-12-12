@@ -11,9 +11,12 @@ Supporte :
 """
 import base64
 import glob
+import hashlib
 import http.server
 import json
 import os
+import random
+import re
 import sqlite3
 import threading
 import time
@@ -154,20 +157,38 @@ def call_sntb_async(cfg, fn_name, args):
     threading.Thread(target=call_sntb_quest, args=(cfg, fn_name, args), daemon=True).start()
 
 
+def get_peer_urls(cfg):
+    urls = []
+    raw_list = cfg.get("peer_urls")
+    if isinstance(raw_list, list):
+        for u in raw_list:
+            s = str(u).strip().rstrip("/")
+            if s and s not in urls:
+                urls.append(s)
+    single = str(cfg.get("peer_url", "")).strip().rstrip("/")
+    if single and single not in urls:
+        urls.append(single)
+    return urls
+
+
 def send_to_peer(cfg, endpoint, payload):
-    peer = cfg.get("peer_url", "").rstrip("/")
-    if not peer:
+    peers = get_peer_urls(cfg)
+    if not peers:
         return False
-    url = peer + endpoint
+    ok_any = False
     data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url, data=data, headers={"Content-Type": "application/json"}, method="POST"
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=3) as r:
-            return r.status == 200
-    except Exception:
-        return False
+    for peer in peers:
+        url = peer + endpoint
+        req = urllib.request.Request(
+            url, data=data, headers={"Content-Type": "application/json"}, method="POST"
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=3) as r:
+                if r.status == 200:
+                    ok_any = True
+        except Exception:
+            pass
+    return ok_any
 
 
 def send_to_peer_async(cfg, endpoint, payload):
@@ -229,10 +250,12 @@ def db_watcher_loop(state: CoopState, stop_event: threading.Event):
     cfg = state.cfg
     local_player = cfg["player_name"]
     last_id = None
+    last_mem_id = None
+    last_diary_id = None
     last_db = None
     last_audio_ts = time.time()
 
-    print(f"[WATCHER] Surveillance SQLite SkyrimNet active ({local_player} / {cfg.get('sync_mode')})...")
+    print(f"[WATCHER] Surveillance SQLite SkyrimNet active (dialogues + memories + diaries)...")
     while not stop_event.is_set():
         try:
             db = find_latest_db(cfg)
@@ -241,19 +264,44 @@ def db_watcher_loop(state: CoopState, stop_event: threading.Event):
                     last_db = db
                     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
                     cur = con.cursor()
-                    cur.execute("SELECT MAX(id) FROM events")
-                    last_id = cur.fetchone()[0] or 0
+                    last_id = cur.execute("SELECT MAX(id) FROM events").fetchone()[0] or 0
+                    try:
+                        last_mem_id = cur.execute("SELECT MAX(id) FROM memories").fetchone()[0] or 0
+                    except Exception:
+                        last_mem_id = 0
+                    try:
+                        last_diary_id = cur.execute("SELECT MAX(id) FROM diary_entries").fetchone()[0] or 0
+                    except Exception:
+                        last_diary_id = 0
                     con.close()
-                    print(f"[WATCHER] Base SQLite connectee: {os.path.basename(db)} (last_id={last_id})")
+                    print(f"[WATCHER] Base SQLite connectee: {os.path.basename(db)} (events={last_id}, mem={last_mem_id}, diary={last_diary_id})")
                 else:
                     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
                     cur = con.cursor()
-                    cur.execute(
+                    rows = cur.execute(
                         "SELECT id, event_type, event_data FROM events WHERE id > ? ORDER BY id ASC",
                         (last_id,),
-                    )
-                    rows = cur.fetchall()
+                    ).fetchall()
+                    try:
+                        mem_rows = cur.execute(
+                            "SELECT m.id, COALESCE(u.actor_name, ''), m.content, COALESCE(m.always_inject, 0) "
+                            "FROM memories m LEFT JOIN uuid_mappings u ON m.actor_uuid = u.uuid "
+                            "WHERE m.id > ? ORDER BY m.id ASC",
+                            (last_mem_id,),
+                        ).fetchall()
+                    except Exception:
+                        mem_rows = []
+                    try:
+                        diary_rows = cur.execute(
+                            "SELECT d.id, COALESCE(u.actor_name, ''), d.content "
+                            "FROM diary_entries d LEFT JOIN uuid_mappings u ON d.actor_uuid = u.uuid "
+                            "WHERE d.id > ? ORDER BY d.id ASC",
+                            (last_diary_id,),
+                        ).fetchall()
+                    except Exception:
+                        diary_rows = []
                     con.close()
+
                     for eid, etype, edata in rows:
                         last_id = eid
                         try:
@@ -261,21 +309,22 @@ def db_watcher_loop(state: CoopState, stop_event: threading.Event):
                         except Exception:
                             continue
                         if "dialogue" in d:
+                            live_local = read_live_papyrus_state(cfg).get("string", {}).get("local_player") or local_player
                             speaker = d.get("speaker") or "?"
-                            listener = d.get("listener") or local_player
+                            listener = d.get("listener") or live_local
                             text = str(d.get("dialogue", "")).strip()
                             if not text:
                                 continue
                             if speaker == "Player":
-                                speaker = local_player
+                                speaker = live_local
                             if listener == "Player":
-                                listener = local_player
-                            added = state.add_dialogue(speaker, listener, text, local_player)
+                                listener = live_local
+                            added = state.add_dialogue(speaker, listener, text, live_local)
                             if added:
                                 print(f"[LOCAL -> PEER] {speaker} -> {listener}: {text}")
                                 call_sntb_async(cfg, "UpdateSharedHistory", [state.format_history_block()])
                                 wav_b64 = None
-                                if speaker != local_player:
+                                if speaker != live_local:
                                     wav_path = find_latest_tts_wav(cfg, last_audio_ts)
                                     if wav_path:
                                         last_audio_ts = os.path.getmtime(wav_path)
@@ -288,17 +337,397 @@ def db_watcher_loop(state: CoopState, stop_event: threading.Event):
                                         "speaker": speaker,
                                         "listener": listener,
                                         "text": text,
-                                        "source_player": local_player,
+                                        "source_player": live_local,
                                         "player_description": cfg.get("player_description", ""),
                                         "audio_b64": wav_b64,
                                     },
                                 )
+
+                    for mid, actor_name, content, always_inj in mem_rows:
+                        last_mem_id = mid
+                        content = str(content or "").strip()
+                        if not content:
+                            continue
+                        h = hashlib.sha256(f"{actor_name}|{content}".encode("utf-8")).hexdigest()
+                        if h in SEEN_MEM_HASHES:
+                            continue
+                        SEEN_MEM_HASHES.add(h)
+                        print(f"[MEM -> PEER] ({actor_name or 'MONDE'}) {content[:80]}")
+                        send_to_peer_async(cfg, "/sync-memory", {
+                            "actor_name": actor_name,
+                            "content": content,
+                            "is_world": bool(always_inj) or (actor_name == ""),
+                            "hash": h,
+                        })
+
+                    for did, actor_name, content in diary_rows:
+                        last_diary_id = did
+                        content = str(content or "").strip()
+                        if not content:
+                            continue
+                        h = hashlib.sha256(f"diary|{actor_name}|{content}".encode("utf-8")).hexdigest()
+                        if h in SEEN_MEM_HASHES:
+                            continue
+                        SEEN_MEM_HASHES.add(h)
+                        print(f"[DIARY -> PEER] ({actor_name}) {content[:80]}")
+                        send_to_peer_async(cfg, "/sync-memory", {
+                            "actor_name": actor_name,
+                            "content": f"Journal de {actor_name}: {content}",
+                            "is_world": False,
+                            "hash": h,
+                        })
         except Exception as e:
             print(f"[WATCHER ERR] {e}")
         time.sleep(float(cfg.get("poll_interval_sec", 0.6)))
 
 
-DASHBOARD_HTML = """<!doctype html>
+SEEN_MEM_HASHES = set()
+OVERLAY_HASHES = {}
+
+
+def overlay_watcher_loop(state: CoopState, stop_event: threading.Event):
+    cfg = state.cfg
+    ov_prompts = os.path.join(cfg["skyrimnet_overwrite_dir"], "overlay", "prompts")
+    initialized = False
+    while not stop_event.is_set():
+        try:
+            if os.path.isdir(ov_prompts):
+                for root, _, files in os.walk(ov_prompts):
+                    for fn in files:
+                        if not fn.lower().endswith((".prompt", ".yaml", ".json", ".txt")):
+                            continue
+                        fp = os.path.join(root, fn)
+                        rel = os.path.relpath(fp, ov_prompts).replace("\\", "/")
+                        try:
+                            with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                                text = f.read()
+                        except Exception:
+                            continue
+                        h = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                        if not initialized:
+                            OVERLAY_HASHES[rel] = h
+                        elif OVERLAY_HASHES.get(rel) != h:
+                            OVERLAY_HASHES[rel] = h
+                            print(f"[BIO/OVERLAY -> PEER] {rel}")
+                            send_to_peer_async(cfg, "/sync-overlay", {
+                                "rel_path": rel,
+                                "content": text,
+                                "sha256": h,
+                            })
+            initialized = True
+        except Exception as e:
+            print(f"[OVERLAY ERR] {e}")
+        time.sleep(3.0)
+
+
+def read_openrouter_key_local(cfg):
+    # Lit la cle OpenRouter uniquement en memoire locale (jamais loggee ni transmise aux pairs)
+    k = str(cfg.get("mj_api_key", "")).strip()
+    if k:
+        return k
+    prov = os.path.join(cfg.get("skyrimnet_overwrite_dir", ""), "config", "Providers.yaml")
+    if os.path.exists(prov):
+        try:
+            with open(prov, "r", encoding="utf-8", errors="ignore") as f:
+                txt = f.read()
+            m = re.search(r"sk-or-v1-[A-Za-z0-9_-]{20,}", txt)
+            if m:
+                return m.group(0)
+        except Exception:
+            pass
+    return ""
+
+
+def fetch_skyrimnet_nearby_characters(sn_url: str, timeout: float = 2.5):
+    # Compatible SkyrimNet 1.4.2 (/config?api=nearby-characters) + fallback 1.3.1 (/test?api=nearby-characters)
+    sn_url = sn_url.rstrip("/")
+    for path in ("/config?api=nearby-characters", "/test?api=nearby-characters"):
+        try:
+            req = urllib.request.Request(f"{sn_url}{path}")
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                parsed = json.loads(r.read().decode("utf-8", errors="ignore"))
+            if isinstance(parsed, list):
+                return parsed
+            if isinstance(parsed, dict):
+                return parsed.get("characters", [])
+        except Exception:
+            continue
+    return []
+
+
+def gather_live_mj_context(state: CoopState):
+    cfg = state.cfg
+    ctx = {
+        "players_live": read_live_papyrus_state(cfg).get("string", {}).get("live_players", ""),
+        "nearby_npcs": [],
+        "recent_dialogues": [],
+        "recent_memories": [],
+        "existing_bio_files": [],
+    }
+    try:
+        chars = fetch_skyrimnet_nearby_characters(cfg["skyrimnet_url"], timeout=2.0)
+        ctx["nearby_npcs"] = [
+            {"name": c.get("name"), "distance": round(float(c.get("distance", 0)), 1)}
+            for c in chars if not c.get("isVirtual") and not c.get("isPlayer")
+        ]
+    except Exception:
+        pass
+
+    db = find_latest_db(cfg)
+    if db:
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            cur = con.cursor()
+            ev_rows = cur.execute("SELECT event_data FROM events ORDER BY id DESC LIMIT 18").fetchall()
+            for (ed,) in reversed(ev_rows):
+                try:
+                    d = json.loads(ed)
+                    if "dialogue" in d:
+                        ctx["recent_dialogues"].append(f"{d.get('speaker','?')} -> {d.get('listener','?')}: {d.get('dialogue','')}")
+                except Exception:
+                    pass
+            try:
+                m_rows = cur.execute(
+                    "SELECT COALESCE(u.actor_name, 'MONDE'), m.content FROM memories m "
+                    "LEFT JOIN uuid_mappings u ON m.actor_uuid = u.uuid ORDER BY m.id DESC LIMIT 10"
+                ).fetchall()
+                ctx["recent_memories"] = [f"[{a}] {c}" for a, c in reversed(m_rows)]
+            except Exception:
+                pass
+            con.close()
+        except Exception:
+            pass
+
+    bio_dir = os.path.join(cfg.get("skyrimnet_overwrite_dir", ""), "overlay", "prompts", "characters")
+    if os.path.isdir(bio_dir):
+        ctx["existing_bio_files"] = sorted([fn for fn in os.listdir(bio_dir) if fn.endswith(".prompt")])[:30]
+    return ctx
+
+
+MJ_SYSTEM_PROMPT = """Tu es le Maitre du Jeu (MJ) IA d'une campagne JDR cooperative dans Skyrim (Skyrim Together Reborn + SkyrimNet).
+On te fournit l'etat en direct de la partie (joueurs humains, PNJ proches, derniers dialogues, souvenirs) et un ordre du joueur ou du MJ.
+Tu dois repondre UNIQUEMENT en JSON valide (sans markdown autour) suivant exactement ce schema :
+{
+  "public_summary": "Resume immersif en francais SANS SPOILER de ce que tu viens de mettre en place en coulisses (2-4 phrases).",
+  "gm_notes": "Details complets pour le MJ (secrets, qui trahit qui, etapes de quete, fiches modifiees).",
+  "narrator_line": "Phrase courte d'ambiance optionnelle lue par le Narrateur en jeu (ou chaine vide \"\").",
+  "world_lore": ["Fait majeur ou debut de quete a graver dans la connaissance du monde sur tous les PC"],
+  "npc_thoughts": [{"npc": "NomExactDuPNJProche", "thought": "Intention ou pensee secrete immediate pour pousser le PNJ a agir ou aborder le groupe"}],
+  "npc_bios": [{"npc_name": "NomPNJ", "filename": "nom_pnj_mj.prompt", "content": "Bloc de consignes/secrets RP en francais pour ce PNJ"}],
+  "quest_scenario": {"filename": "0150_mj_quete_active.prompt", "content": "Consignes globales de quete/evenement actif pour les PNJ concernes (ou vide si pas de quete)"}
+}
+Regles :
+- Utilise en priorite les PNJ proches reels listes dans le contexte.
+- Ne mets dans npc_bios / quest_scenario que ce qui est pertinent pour l'ordre demande (laisse [] ou \"\" si inutile).
+- Ecris tout en francais naturel et immersif, adapte a l'univers de Skyrim."""
+
+
+def run_mj_ai_order(state: CoopState, order_text: str, no_spoiler: bool = True, speak_narrator: bool = True):
+    cfg = state.cfg
+    api_key = read_openrouter_key_local(cfg)
+    if not api_key:
+        return {
+            "ok": False,
+            "error": "Cle API OpenRouter introuvable. Verifie SkyrimNet/config/Providers.yaml ou renseigne-la dans le lanceur.",
+        }
+
+    ctx = gather_live_mj_context(state)
+    model = cfg.get("mj_model") or "deepseek/deepseek-v3.2"
+    user_payload = (
+        f"ORDRE DU JOUEUR / MJ :\n{order_text}\n\n"
+        f"CONTEXTE EN DIRECT DE LA PARTIE :\n{json.dumps(ctx, ensure_ascii=False, indent=2)}"
+    )
+    body = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": MJ_SYSTEM_PROMPT},
+            {"role": "user", "content": user_payload},
+        ],
+        "temperature": 0.8,
+        "response_format": {"type": "json_object"},
+    }
+    req = urllib.request.Request(
+        "https://openrouter.ai/api/v1/chat/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://skyrimnet-together-bridge.local",
+            "X-Title": "SkyrimNet Together MJ IA",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            raw = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        content = raw["choices"][0]["message"]["content"].strip()
+        if content.startswith("```"):
+            content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content, flags=re.DOTALL).strip()
+        plan = json.loads(content)
+    except Exception as e:
+        return {"ok": False, "error": f"Erreur appel LLM MJ ({model}): {e}"}
+
+    applied = {"lore": 0, "thoughts": 0, "bios": 0, "quest": False, "narrator": False}
+    ov_prompts = os.path.join(cfg.get("skyrimnet_overwrite_dir", ""), "overlay", "prompts")
+
+    # 1. Lore mondial (sur tous les PC)
+    for lore in plan.get("world_lore") or []:
+        lore = str(lore).strip()
+        if not lore:
+            continue
+        h = hashlib.sha256(f"|{lore}".encode("utf-8")).hexdigest()
+        SEEN_MEM_HASHES.add(h)
+        call_sntb_async(cfg, "SyncSharedMemory", ["", lore, True])
+        send_to_peer_async(cfg, "/world-lore", {"content": lore, "_forwarded": True})
+        applied["lore"] += 1
+
+    # 2. Pensees secretes PNJ (declenchent des actions/rencontres en jeu)
+    for item in plan.get("npc_thoughts") or []:
+        npc = str(item.get("npc", "")).strip()
+        th = str(item.get("thought", "")).strip()
+        if npc and th:
+            call_sntb_async(cfg, "InjectNpcThought", [npc, th])
+            send_to_peer_async(cfg, "/mj-thought", {"npc": npc, "thought": th})
+            applied["thoughts"] += 1
+
+    # 3. Bios / intentions secretes PNJ dans overlay/prompts/characters/ (synchro 2 PC)
+    for bio in plan.get("npc_bios") or []:
+        fn = re.sub(r"[^a-zA-Z0-9_.-]", "_", str(bio.get("filename", "")).strip())
+        txt = str(bio.get("content", "")).strip()
+        if fn and txt:
+            if not fn.endswith(".prompt"):
+                fn += ".prompt"
+            rel = f"characters/{fn}"
+            dest = os.path.join(ov_prompts, "characters", fn)
+            try:
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                with open(dest, "w", encoding="utf-8") as f:
+                    f.write(txt + "\n")
+                h = hashlib.sha256((txt + "\n").encode("utf-8")).hexdigest()
+                OVERLAY_HASHES[rel] = h
+                send_to_peer_async(cfg, "/sync-overlay", {"rel_path": rel, "content": txt + "\n", "sha256": h})
+                applied["bios"] += 1
+            except Exception as e:
+                print(f"[MJ BIO ERR] {e}")
+
+    # 4. Quete / scenario actif dans overlay/prompts/submodules/guidelines/ (synchro 2 PC)
+    q = plan.get("quest_scenario") or {}
+    q_fn = re.sub(r"[^a-zA-Z0-9_.-]", "_", str(q.get("filename", "")).strip())
+    q_txt = str(q.get("content", "")).strip()
+    if q_fn and q_txt:
+        if not q_fn.endswith(".prompt"):
+            q_fn += ".prompt"
+        rel = f"submodules/guidelines/{q_fn}"
+        dest = os.path.join(ov_prompts, "submodules", "guidelines", q_fn)
+        try:
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with open(dest, "w", encoding="utf-8") as f:
+                f.write(q_txt + "\n")
+            h = hashlib.sha256((q_txt + "\n").encode("utf-8")).hexdigest()
+            OVERLAY_HASHES[rel] = h
+            send_to_peer_async(cfg, "/sync-overlay", {"rel_path": rel, "content": q_txt + "\n", "sha256": h})
+            applied["quest"] = True
+        except Exception as e:
+            print(f"[MJ QUEST ERR] {e}")
+
+    # 5. Voix du Narrateur (optionnelle, sur tous les PC)
+    narr = str(plan.get("narrator_line", "")).strip()
+    if narr:
+        state.add_dialogue("Narrateur MJ", "Groupe", narr, "MJ")
+        call_sntb_async(cfg, "UpdateSharedHistory", [state.format_history_block()])
+        call_sntb_async(cfg, "NarrateScene", [narr, False])
+        if speak_narrator and cfg.get("play_remote_audio", True):
+            play_pockettts_for_speaker_async(cfg, "Narrator", narr)
+        send_to_peer_async(cfg, "/mj-narrate", {"text": narr, "add_to_lore": False, "speak_tts": speak_narrator, "_forwarded": True})
+        applied["narrator"] = True
+
+    return {
+        "ok": True,
+        "public_summary": plan.get("public_summary", "Scénario mis à jour en coulisses."),
+        "gm_notes": "" if no_spoiler else plan.get("gm_notes", ""),
+        "applied": applied,
+        "context_snapshot": {
+            "nearby_count": len(ctx["nearby_npcs"]),
+            "nearby_names": [n["name"] for n in ctx["nearby_npcs"][:10]],
+        },
+    }
+
+
+def play_pockettts_for_speaker_async(cfg, speaker_name, text):
+    if not text:
+        return
+    def _run():
+        try:
+            sn_url = cfg["skyrimnet_url"].rstrip("/")
+            char_uuid = None
+            try:
+                chars = fetch_skyrimnet_nearby_characters(sn_url, timeout=2.5)
+                target = str(speaker_name or "").strip().lower()
+                for c in chars:
+                    if str(c.get("name", "")).strip().lower() == target:
+                        char_uuid = c.get("actorUUID") or c.get("uuid")
+                        break
+            except Exception:
+                pass
+
+            payload = {"text": str(text).strip()}
+            if char_uuid:
+                # SkyrimNet 1.4.2 utilise actorUUID ; 1.3.1 utilisait character_uuid
+                payload["actorUUID"] = char_uuid
+                payload["character_uuid"] = char_uuid
+
+            data = json.dumps(payload).encode("utf-8")
+            audio_id = None
+            is_v142 = False
+            # 1) Essai endpoint SkyrimNet 1.4.2 (/config?api=test-tts) puis fallback 1.3.1 (/test?api=tts)
+            for tts_ep, v142_flag in (("/config?api=test-tts", True), ("/test?api=tts", False)):
+                try:
+                    req2 = urllib.request.Request(
+                        f"{sn_url}{tts_ep}",
+                        data=data,
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req2, timeout=10) as resp2:
+                        res = json.loads(resp2.read().decode("utf-8", errors="ignore"))
+                    if res.get("audio_id"):
+                        audio_id = res["audio_id"]
+                        is_v142 = v142_flag
+                        break
+                except Exception:
+                    continue
+
+            if not audio_id:
+                return
+
+            # 2) Recuperation du flux WAV (1.4.2: /audio?api=stream&id=... | 1.3.1: /test?api=audio&id=...)
+            stream_eps = ["/audio?api=stream&id=", "/test?api=audio&id="] if is_v142 else ["/test?api=audio&id=", "/audio?api=stream&id="]
+            for s_ep in stream_eps:
+                try:
+                    req3 = urllib.request.Request(f"{sn_url}{s_ep}{audio_id}")
+                    with urllib.request.urlopen(req3, timeout=10) as resp3:
+                        wav_bytes = resp3.read()
+                    if wav_bytes and wav_bytes[:4] == b"RIFF":
+                        play_wav_bytes_async(wav_bytes)
+                        return
+                except Exception:
+                    continue
+
+            # 3) Ultime secours 1.4.2 : lecture directe par le lecteur interne SkyrimNet (/audio?api=play)
+            if is_v142:
+                req_play = urllib.request.Request(
+                    f"{sn_url}/audio?api=play",
+                    data=json.dumps({"id": audio_id}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                urllib.request.urlopen(req_play, timeout=5).close()
+        except Exception as e:
+            print(f"[POCKETTTS] Erreur relais vocal PocketTTS ({speaker_name}): {e}")
+    threading.Thread(target=_run, daemon=True).start()
+
+
+DASHBOARD_HTML = r"""<!doctype html>
 <html lang="fr"><head><meta charset="utf-8"><title>SkyrimNet Together Bridge</title>
 <style>
 body{font-family:system-ui,sans-serif;background:#0f1218;color:#e5e7eb;padding:20px;max-width:960px;margin:auto}
@@ -307,13 +736,31 @@ body{font-family:system-ui,sans-serif;background:#0f1218;color:#e5e7eb;padding:2
 h1{color:#93c5fd;margin:0 0 14px} h2{color:#bfdbfe;margin:0 0 10px;font-size:16px}
 input,select,button{background:#10141d;color:#f3f4f6;border:1px solid #374151;border-radius:6px;padding:8px;margin:4px 0;width:100%;box-sizing:border-box}
 button{background:#2563eb;border:none;cursor:pointer;font-weight:600} button:hover{background:#1d4ed8}
-pre{white-space:pre-wrap;font-size:12px;background:#0c0f15;padding:10px;border-radius:6px;max-height:260px;overflow:auto}
+pre{white-space:pre-wrap;font-size:12px;background:#0c0f15;padding:10px;border-radius:6px;max-height:220px;overflow:auto}
+#chatfeed{background:#0c0f15;border-radius:6px;padding:10px;max-height:260px;overflow:auto;font-size:14px;line-height:1.45}
+.line{padding:5px 0;border-bottom:1px solid #1f2937}
+.ts{color:#6b7280;font-size:12px;margin-right:6px}
+.spk{color:#60a5fa;font-weight:700}
+.lst{color:#9ca3af;font-size:12px}
+.row{display:flex;align-items:center;gap:10px;margin-bottom:8px}
+.row input[type=checkbox]{width:auto}
 </style></head><body>
 <h1>SkyrimNet Together Bridge</h1>
+<div class="card">
+  <h2>Fil de discussion en direct (Option A &amp; B)</h2>
+  <div class="row">
+    <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+      <input type="checkbox" id="tts_toggle" onchange="toggleTts()">
+      Relais vocal PocketTTS automatique pour les discussions de mon ami (sans Discord)
+    </label>
+  </div>
+  <div id="chatfeed">En attente de dialogues...</div>
+</div>
 <div class="grid">
   <div class="card">
     <h2>Parler a un PNJ (Relais Option B)</h2>
-    <input id="npc" placeholder="Nom du PNJ (ex: Hulda)">
+    <input id="sender" placeholder="Qui parle ? (auto-detecte, ex: joueur2)">
+    <input id="npc" placeholder="Nom du PNJ (ex: Frodnar)">
     <input id="msg" placeholder="Message a dire au PNJ...">
     <button onclick="sendTalk()">Envoyer au PNJ (via Cerveau Hote)</button>
   </div>
@@ -335,6 +782,8 @@ pre{white-space:pre-wrap;font-size:12px;background:#0c0f15;padding:10px;border-r
       <button onclick="sendThought()">Injecter Pensee IA (GenerateNPCThought)</button>
     </div>
     <div>
+      <input id="lore_text" placeholder="Fait majeur JDR (ex: Maxou a epouse Camilla a Rivebois)">
+      <button onclick="sendLore()" style="background:#059669">Graver dans le Lore Mondial (2 PC)</button>
       <button onclick="toggleCam(true)">Activer Camera Libre MJ</button>
       <button onclick="toggleCam(false)" style="background:#4b5563">Desactiver Camera Libre</button>
     </div>
@@ -347,7 +796,7 @@ async function post(ep, obj){
   return r.json();
 }
 async function sendTalk(){
-  await post('/remote-talk',{target_npc:npc.value,message:msg.value}); msg.value=''; tick();
+  await post('/remote-talk',{source_player:sender.value.trim(),target_npc:npc.value,message:msg.value}); msg.value=''; tick();
 }
 async function sendOpinion(){
   await post('/opinion',{npc:op_npc.value,player:op_player.value,delta:parseInt(op_delta.value||0),note:op_note.value}); tick();
@@ -355,12 +804,33 @@ async function sendOpinion(){
 async function sendThought(){
   await post('/mj-thought',{npc:mj_npc.value,thought:mj_thought.value}); mj_thought.value='';
 }
+async function sendLore(){
+  if(!lore_text.value.trim()) return;
+  await post('/world-lore',{content:lore_text.value.trim()}); lore_text.value='';
+}
 async function toggleCam(on){ await post('/mj-freecam',{enable:on,speed:6.0}); }
+async function toggleTts(){
+  await post('/toggle-tts',{enabled:document.getElementById('tts_toggle').checked});
+}
+function esc(s){ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 async function tick(){
   const j = await (await fetch('/status')).json();
   document.getElementById('out').textContent = JSON.stringify(j, null, 2);
+  document.getElementById('tts_toggle').checked = !!j.speak_remote_text;
+  const feed = document.getElementById('chatfeed');
+  if (j.recent_history && j.recent_history.length) {
+    feed.innerHTML = j.recent_history.map(h =>
+      `<div class="line"><span class="ts">[${esc(h.ts)}]</span><span class="spk">${esc(h.speaker)}</span> <span class="lst">&rarr; ${esc(h.listener)} :</span> ${esc(h.text)}</div>`
+    ).join('');
+    feed.scrollTop = feed.scrollHeight;
+  }
+  const sEl = document.getElementById('sender');
+  if (!sEl.value && j.papyrus_live_state && j.papyrus_live_state.string && j.papyrus_live_state.string.live_players) {
+    const m = j.papyrus_live_state.string.live_players.match(/-\s+([^\(\n]+?)\s+\([^)]*compagnon humain/);
+    if (m && m[1]) sEl.value = m[1].trim();
+  }
 }
-tick(); setInterval(tick, 2000);
+tick(); setInterval(tick, 1500);
 </script></body></html>"""
 
 
@@ -384,6 +854,7 @@ def make_handler(state: CoopState):
                         "player": state.cfg["player_name"],
                         "role": state.cfg["role"],
                         "sync_mode": state.cfg.get("sync_mode", "option_a"),
+                        "speak_remote_text": bool(state.cfg.get("play_remote_audio", True)),
                         "papyrus_live_state": read_live_papyrus_state(state.cfg),
                         "players": state.players,
                         "opinions": state.opinions,
@@ -424,12 +895,20 @@ def make_handler(state: CoopState):
                         call_sntb_async(state.cfg, "SyncRemotePlayerSpeech", [src_p, listener, text, False])
                     else:
                         call_sntb_async(state.cfg, "RelayNpcReply", [speaker, listener, text])
-                    if state.cfg.get("play_remote_audio", True) and data.get("audio_b64"):
-                        try:
-                            play_wav_bytes_async(base64.b64decode(data["audio_b64"]))
-                        except Exception:
-                            pass
+                    if state.cfg.get("play_remote_audio", True):
+                        if data.get("audio_b64"):
+                            try:
+                                play_wav_bytes_async(base64.b64decode(data["audio_b64"]))
+                            except Exception:
+                                play_pockettts_for_speaker_async(state.cfg, speaker, text)
+                        else:
+                            play_pockettts_for_speaker_async(state.cfg, speaker, text)
                 self._send_json(200, {"ok": True, "added": added})
+                return
+
+            if self.path == "/toggle-tts":
+                state.cfg["play_remote_audio"] = bool(data.get("enabled", True))
+                self._send_json(200, {"ok": True, "play_remote_audio": state.cfg["play_remote_audio"]})
                 return
 
             if self.path == "/remote-talk":
@@ -477,6 +956,135 @@ def make_handler(state: CoopState):
                 self._send_json(200, {"ok": True})
                 return
 
+            if self.path == "/sync-memory":
+                actor_name = str(data.get("actor_name", "")).strip()
+                content = str(data.get("content", "")).strip()
+                is_world = bool(data.get("is_world", False))
+                h = data.get("hash") or hashlib.sha256(f"{actor_name}|{content}".encode("utf-8")).hexdigest()
+                if content and h not in SEEN_MEM_HASHES:
+                    SEEN_MEM_HASHES.add(h)
+                    print(f"[PEER -> LOCAL MEM] ({actor_name or 'MONDE'}) {content[:80]}")
+                    call_sntb_async(state.cfg, "SyncSharedMemory", [actor_name, content, is_world])
+                self._send_json(200, {"ok": True})
+                return
+
+            if self.path == "/sync-overlay":
+                rel = str(data.get("rel_path", "")).replace("\\", "/").lstrip("/")
+                content = data.get("content", "")
+                h = data.get("sha256") or hashlib.sha256(content.encode("utf-8")).hexdigest()
+                if rel and ".." not in rel:
+                    ov_prompts = os.path.join(state.cfg["skyrimnet_overwrite_dir"], "overlay", "prompts")
+                    dest = os.path.normpath(os.path.join(ov_prompts, rel))
+                    if dest.startswith(os.path.normpath(ov_prompts)):
+                        os.makedirs(os.path.dirname(dest), exist_ok=True)
+                        OVERLAY_HASHES[rel] = h
+                        with open(dest, "w", encoding="utf-8") as f:
+                            f.write(content)
+                        print(f"[PEER -> LOCAL BIO/OVERLAY] {rel}")
+                self._send_json(200, {"ok": True})
+                return
+
+            if self.path == "/world-lore":
+                content = str(data.get("content", "")).strip()
+                if content:
+                    h = hashlib.sha256(f"|{content}".encode("utf-8")).hexdigest()
+                    SEEN_MEM_HASHES.add(h)
+                    call_sntb_async(state.cfg, "SyncSharedMemory", ["", content, True])
+                    if not data.get("_forwarded"):
+                        send_to_peer_async(state.cfg, "/world-lore", {"content": content, "_forwarded": True})
+                self._send_json(200, {"ok": True})
+                return
+
+            if self.path == "/jdr-roll":
+                live_local = read_live_papyrus_state(state.cfg).get("string", {}).get("local_player") or state.cfg["player_name"]
+                player = str(data.get("player") or live_local).strip()
+                target_npc = str(data.get("target_npc", "")).strip()
+                skill = str(data.get("skill", "Persuasion")).strip()
+                bonus = int(data.get("bonus", 0) or 0)
+                intent = str(data.get("intent", "")).strip()
+                raw_roll = int(data.get("raw_roll") or random.randint(1, 20))
+                total = raw_roll + bonus
+
+                if raw_roll == 20:
+                    verdict = "REUSSITE CRITIQUE"
+                    effect = "est irresistible et magistrale : la cible est totalement convaincue et cede sur-le-champ."
+                elif raw_roll == 1:
+                    verdict = "ECHEC CRITIQUE"
+                    effect = "echoue de facon catastrophique et maladroite : la cible est vexee, mefiante ou furieuse."
+                elif total >= 12:
+                    verdict = "REUSSITE"
+                    effect = "reussit : la cible hesite puis se laisse convaincre."
+                else:
+                    verdict = "ECHEC"
+                    effect = "echoue : la cible reste sceptique et refuse."
+
+                intent_part = f" ({intent})" if intent else ""
+                target_part = f" envers {target_npc}" if target_npc else ""
+                narration = (
+                    f"[JET DE DES JDR : {raw_roll}{'+' + str(bonus) if bonus > 0 else (str(bonus) if bonus < 0 else '')}={total}/20 — {verdict} en {skill}] "
+                    f"La tentative de {player}{target_part}{intent_part} {effect}"
+                )
+                is_forwarded = bool(data.get("_forwarded", False))
+                trigger_npc = bool(data.get("trigger_npc", True)) and (not is_forwarded)
+
+                state.add_dialogue(f"D20 {skill}", target_npc or "Groupe", f"{player}: {total}/20 ({verdict}){intent_part}", player)
+                call_sntb_async(state.cfg, "UpdateSharedHistory", [state.format_history_block()])
+                call_sntb_async(state.cfg, "RollD20Check", [player, target_npc, skill, total, verdict, narration, trigger_npc])
+
+                if not is_forwarded:
+                    fwd = {
+                        "player": player,
+                        "target_npc": target_npc,
+                        "skill": skill,
+                        "bonus": bonus,
+                        "intent": intent,
+                        "raw_roll": raw_roll,
+                        "trigger_npc": False,
+                        "_forwarded": True,
+                    }
+                    send_to_peer_async(state.cfg, "/jdr-roll", fwd)
+
+                self._send_json(200, {"ok": True, "raw_roll": raw_roll, "bonus": bonus, "total": total, "verdict": verdict, "narration": narration})
+                return
+
+            if self.path == "/mj-narrate":
+                text = str(data.get("text", "")).strip()
+                add_to_lore = bool(data.get("add_to_lore", True))
+                speak_tts = bool(data.get("speak_tts", True))
+                if text:
+                    state.add_dialogue("Narrateur MJ", "Groupe", text, "MJ")
+                    call_sntb_async(state.cfg, "UpdateSharedHistory", [state.format_history_block()])
+                    call_sntb_async(state.cfg, "NarrateScene", [text, add_to_lore])
+                    if speak_tts and state.cfg.get("play_remote_audio", True):
+                        play_pockettts_for_speaker_async(state.cfg, "Narrator", text)
+                    if not data.get("_forwarded"):
+                        send_to_peer_async(state.cfg, "/mj-narrate", {
+                            "text": text,
+                            "add_to_lore": add_to_lore,
+                            "speak_tts": speak_tts,
+                            "_forwarded": True,
+                        })
+                self._send_json(200, {"ok": True})
+                return
+
+            if self.path == "/mj-ai":
+                order = str(data.get("order", "")).strip()
+                no_spoiler = bool(data.get("no_spoiler", True))
+                speak_narrator = bool(data.get("speak_narrator", True))
+                req_model = str(data.get("model", "")).strip()
+                if req_model:
+                    state.cfg["mj_model"] = req_model
+                if not order:
+                    self._send_json(400, {"ok": False, "error": "missing order"})
+                    return
+                res = run_mj_ai_order(state, order, no_spoiler=no_spoiler, speak_narrator=speak_narrator)
+                self._send_json(200 if res.get("ok") else 500, res)
+                return
+
+            if self.path == "/mj-context":
+                self._send_json(200, {"ok": True, "context": gather_live_mj_context(state)})
+                return
+
             if self.path == "/mj-freecam":
                 enable = bool(data.get("enable", False))
                 speed = float(data.get("speed", 6.0))
@@ -495,6 +1103,8 @@ def main():
     stop_event = threading.Event()
     t = threading.Thread(target=db_watcher_loop, args=(state, stop_event), daemon=True)
     t.start()
+    t2 = threading.Thread(target=overlay_watcher_loop, args=(state, stop_event), daemon=True)
+    t2.start()
 
     server = http.server.ThreadingHTTPServer(
         (cfg.get("listen_host", "0.0.0.0"), int(cfg.get("listen_port", 8765))),

@@ -56,12 +56,12 @@ Ce document est conçu pour permettre à n'importe quel **agent IA** (Claude, GP
    - Pour empêcher SkyrimNet de faire parler l'avatar d'un ami comme un PNJ, `SNTB_Controller` l'ajoute dynamiquement à :
      - `SNTB_RemotePlayerFaction` (`0x000800` dans `SkyrimNetTogetherBridge.esp`)
      - `SkyrimNet_ActorBlacklistFaction` (`0x0012DB` dans `SkyrimNet.esp`)
-4. **Synthèse vocale PocketTTS native sans 2e appel LLM** :
+4. **Synthèse vocale PocketTTS native sans 2e appel LLM (`SkyrimNet 1.4.2` + fallback `1.3.1`)** :
    - PocketTTS streame l'audio en RAM sans écrire de `.wav` sur le disque lors des dialogues normaux.
-   - Pour rejouer la **vraie voix PocketTTS** d'un PNJ (ou du `Narrator`) sur le PC des amis sans refaire d'appel LLM :
-     1. `GET http://127.0.0.1:8080/test?api=nearby-characters` → récupère l'`uuid` correspondant au `name` du PNJ.
-     2. `POST http://127.0.0.1:8080/test?api=tts` avec `{"text": "...", "character_uuid": "<uuid>"}` → renvoie `{"audio_id": "tts_..."}`.
-     3. `GET http://127.0.0.1:8080/test?api=audio&id=tts_...` → renvoie un flux `audio/wav` (`RIFF`) pur, joué immédiatement via `winsound.PlaySound`.
+   - **Important (`SkyrimNet 1.4.2` vs `1.3.1`)** : la version `1.4.2` a supprimé l'ancienne UI `web/` et remplacé les routes `/test?api=...` par `/config?api=...` et `/audio?api=...` (avec le champ `actorUUID` au lieu de `character_uuid`). `bridge_daemon.py` implémente les routes `1.4.2` en priorité avec fallback transparent sur `1.3.1` :
+     1. `GET /config?api=nearby-characters` *(fallback `1.3.1`: `/test?api=nearby-characters`)* → récupère `actorUUID` (ou `uuid`) correspondant au `name` du PNJ.
+     2. `POST /config?api=test-tts` *(fallback `1.3.1`: `/test?api=tts`)* avec `{"text": "...", "actorUUID": "<uuid>", "character_uuid": "<uuid>"}` → renvoie `{"audio_id": "tts_..."}`.
+     3. `GET /audio?api=stream&id=tts_...` *(fallback `1.3.1`: `/test?api=audio&id=tts_...`, ou lecture directe `POST /audio?api=play`)* → renvoie un flux `audio/wav` (`RIFF`) pur, joué immédiatement via `winsound.PlaySound`.
 
 ---
 

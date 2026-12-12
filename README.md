@@ -1,6 +1,6 @@
 # SkyrimNet Together Bridge (Open-Source — MIT)
 
-Pont multijoueur natif et boîte à outils JDR reliant **Skyrim Together Reborn (STR 1.8.4)** et **SkyrimNet (1.3.1+)** sur **Skyrim Special Edition (`1.7.104.0` / SKSE `2.3.1`)**.
+Pont multijoueur natif et boîte à outils JDR reliant **Skyrim Together Reborn (STR 1.8.4)** et **SkyrimNet (1.4.2+ / rétrocompatible 1.3.1)** sur **Skyrim Special Edition (`1.7.104.0` / SKSE `2.3.1`)**.
 
 > **Pour les agents IA (Claude, ChatGPT, Gemini, Cursor, Antigravity...)** : lisez en priorité **[ARCHITECTURE_POUR_IA.md](./ARCHITECTURE_POUR_IA.md)** qui documente l'intégralité des flux binaires, scripts Papyrus, contraintes Inja, schémas SQLite et endpoints HTTP.
 

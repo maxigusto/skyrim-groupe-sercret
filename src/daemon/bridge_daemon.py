@@ -438,6 +438,23 @@ def read_openrouter_key_local(cfg):
     return ""
 
 
+def fetch_skyrimnet_nearby_characters(sn_url: str, timeout: float = 2.5):
+    # Compatible SkyrimNet 1.4.2 (/config?api=nearby-characters) + fallback 1.3.1 (/test?api=nearby-characters)
+    sn_url = sn_url.rstrip("/")
+    for path in ("/config?api=nearby-characters", "/test?api=nearby-characters"):
+        try:
+            req = urllib.request.Request(f"{sn_url}{path}")
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                parsed = json.loads(r.read().decode("utf-8", errors="ignore"))
+            if isinstance(parsed, list):
+                return parsed
+            if isinstance(parsed, dict):
+                return parsed.get("characters", [])
+        except Exception:
+            continue
+    return []
+
+
 def gather_live_mj_context(state: CoopState):
     cfg = state.cfg
     ctx = {
@@ -448,10 +465,7 @@ def gather_live_mj_context(state: CoopState):
         "existing_bio_files": [],
     }
     try:
-        sn_url = cfg["skyrimnet_url"].rstrip("/")
-        req = urllib.request.Request(f"{sn_url}/test?api=nearby-characters")
-        with urllib.request.urlopen(req, timeout=2.0) as r:
-            chars = json.loads(r.read().decode("utf-8", errors="ignore")).get("characters", [])
+        chars = fetch_skyrimnet_nearby_characters(cfg["skyrimnet_url"], timeout=2.0)
         ctx["nearby_npcs"] = [
             {"name": c.get("name"), "distance": round(float(c.get("distance", 0)), 1)}
             for c in chars if not c.get("isVirtual") and not c.get("isPlayer")
@@ -647,38 +661,67 @@ def play_pockettts_for_speaker_async(cfg, speaker_name, text):
             sn_url = cfg["skyrimnet_url"].rstrip("/")
             char_uuid = None
             try:
-                req = urllib.request.Request(f"{sn_url}/test?api=nearby-characters")
-                with urllib.request.urlopen(req, timeout=3) as resp:
-                    chars = json.loads(resp.read().decode("utf-8", errors="ignore")).get("characters", [])
+                chars = fetch_skyrimnet_nearby_characters(sn_url, timeout=2.5)
                 target = str(speaker_name or "").strip().lower()
                 for c in chars:
                     if str(c.get("name", "")).strip().lower() == target:
-                        char_uuid = c.get("uuid")
+                        char_uuid = c.get("actorUUID") or c.get("uuid")
                         break
             except Exception:
                 pass
 
             payload = {"text": str(text).strip()}
             if char_uuid:
+                # SkyrimNet 1.4.2 utilise actorUUID ; 1.3.1 utilisait character_uuid
+                payload["actorUUID"] = char_uuid
                 payload["character_uuid"] = char_uuid
 
             data = json.dumps(payload).encode("utf-8")
-            req2 = urllib.request.Request(
-                f"{sn_url}/test?api=tts",
-                data=data,
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req2, timeout=10) as resp2:
-                res = json.loads(resp2.read().decode("utf-8", errors="ignore"))
-            audio_id = res.get("audio_id")
+            audio_id = None
+            is_v142 = False
+            # 1) Essai endpoint SkyrimNet 1.4.2 (/config?api=test-tts) puis fallback 1.3.1 (/test?api=tts)
+            for tts_ep, v142_flag in (("/config?api=test-tts", True), ("/test?api=tts", False)):
+                try:
+                    req2 = urllib.request.Request(
+                        f"{sn_url}{tts_ep}",
+                        data=data,
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req2, timeout=10) as resp2:
+                        res = json.loads(resp2.read().decode("utf-8", errors="ignore"))
+                    if res.get("audio_id"):
+                        audio_id = res["audio_id"]
+                        is_v142 = v142_flag
+                        break
+                except Exception:
+                    continue
+
             if not audio_id:
                 return
-            req3 = urllib.request.Request(f"{sn_url}/test?api=audio&id={audio_id}")
-            with urllib.request.urlopen(req3, timeout=10) as resp3:
-                wav_bytes = resp3.read()
-            if wav_bytes and wav_bytes[:4] == b"RIFF":
-                play_wav_bytes_async(wav_bytes)
+
+            # 2) Recuperation du flux WAV (1.4.2: /audio?api=stream&id=... | 1.3.1: /test?api=audio&id=...)
+            stream_eps = ["/audio?api=stream&id=", "/test?api=audio&id="] if is_v142 else ["/test?api=audio&id=", "/audio?api=stream&id="]
+            for s_ep in stream_eps:
+                try:
+                    req3 = urllib.request.Request(f"{sn_url}{s_ep}{audio_id}")
+                    with urllib.request.urlopen(req3, timeout=10) as resp3:
+                        wav_bytes = resp3.read()
+                    if wav_bytes and wav_bytes[:4] == b"RIFF":
+                        play_wav_bytes_async(wav_bytes)
+                        return
+                except Exception:
+                    continue
+
+            # 3) Ultime secours 1.4.2 : lecture directe par le lecteur interne SkyrimNet (/audio?api=play)
+            if is_v142:
+                req_play = urllib.request.Request(
+                    f"{sn_url}/audio?api=play",
+                    data=json.dumps({"id": audio_id}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                urllib.request.urlopen(req_play, timeout=5).close()
         except Exception as e:
             print(f"[POCKETTTS] Erreur relais vocal PocketTTS ({speaker_name}): {e}")
     threading.Thread(target=_run, daemon=True).start()

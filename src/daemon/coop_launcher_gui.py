@@ -873,12 +873,15 @@ class CoopLauncherApp:
             except Exception:
                 pass
 
-            try:
-                req = urllib.request.Request(f"{sn_url}/test?api=nearby-characters")
-                with urllib.request.urlopen(req, timeout=1.2) as r:
-                    sn_ok = r.status == 200
-            except Exception:
-                pass
+            for check_ep in ("/config?api=nearby-characters", "/test?api=nearby-characters", "/"):
+                try:
+                    req = urllib.request.Request(f"{sn_url}{check_ep}")
+                    with urllib.request.urlopen(req, timeout=1.0) as r:
+                        if r.status == 200:
+                            sn_ok = True
+                            break
+                except Exception:
+                    continue
 
             self.root.after(0, self._update_live_ui, bridge_ok, sn_ok, status_data)
             time.sleep(2.0)
