@@ -359,8 +359,14 @@ class CoopLauncherApp:
             font=("Segoe UI", 10),
         ).grid(row=6, column=0, columnspan=2, sticky="w", pady=8)
 
+        hear_frame = tk.Frame(form, bg=CARD)
+        hear_frame.grid(row=7, column=0, columnspan=2, sticky="w", pady=(2, 6))
+        tk.Label(hear_frame, text="Portée d'écoute des dialogues distants (mètres, 0 = désactivé) :", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(0, 8))
+        self.ent_hear = self._make_entry(hear_frame, width=8)
+        self.ent_hear.pack(side="left")
+
         act_row = tk.Frame(form, bg=CARD)
-        act_row.grid(row=7, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        act_row.grid(row=8, column=0, columnspan=2, sticky="w", pady=(10, 0))
         self._make_btn(act_row, "💾 Sauvegarder la configuration", self.save_ui_config, bg=GREEN).pack(side="left", padx=(0, 8))
         self._make_btn(act_row, "🛡 Ouvrir le Pare-feu Windows (port 8765)", self.open_firewall, bg="#4b5563").pack(side="left", padx=4)
 
@@ -650,6 +656,9 @@ class CoopLauncherApp:
         self.ent_overwrite.delete(0, "end")
         self.ent_overwrite.insert(0, base_ov)
         self.var_pockettts.set(bool(self.cfg.get("play_remote_audio", True)))
+        if hasattr(self, "ent_hear"):
+            self.ent_hear.delete(0, "end")
+            self.ent_hear.insert(0, str(self.cfg.get("hear_distance_m", 20)))
 
     def browse_overwrite(self):
         d = filedialog.askdirectory(title="Sélectionne le dossier 'overwrite' de ton Mod Organizer 2")
@@ -682,6 +691,11 @@ class CoopLauncherApp:
         self.cfg["skyrimnet_overwrite_dir"] = sn_ov
         self.cfg["storage_util_dir"] = su_ov
         self.cfg["play_remote_audio"] = bool(self.var_pockettts.get())
+        if hasattr(self, "ent_hear"):
+            try:
+                self.cfg["hear_distance_m"] = max(0.0, float(self.ent_hear.get().strip() or 20))
+            except ValueError:
+                self.cfg["hear_distance_m"] = 20.0
 
         save_config(self.cfg)
         self._load_cfg_into_ui()
