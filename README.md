@@ -68,12 +68,22 @@ SkyrimNet_Together_Bridge_Mod/
    python tools\build_esp.py
    ```
 2. **Recompiler les scripts Papyrus (`.psc` → `.pex`) avec Caprica** :
+
+   > **Sources requises** : le `.psc` importe `MiscUtil` / `JsonUtil` / `StorageUtil` (PapyrusUtil AE SE), `SkyrimTogetherUtils` (STR) et `SkyrimNetApi` (SkyrimNet 1.4.2). Les stubs de `tools/vanilla_stubs/` ne couvrent que les types vanilla.
+   > **Piège** : dans une fonction `Global`, les propriétés `AutoReadOnly` du script sont **inaccessibles** → utiliser des constantes littérales.
+
    ```powershell
    cd src\papyrus
    ..\..\tools\caprica\Caprica.exe --game skyrim --flags ..\..\tools\TESV_Papyrus_Flags.flg `
-     --import "..\..\tools\vanilla_stubs;.;<Chemin_STR>\scripts\source;<Chemin_PapyrusUtil>\Scripts\Source;<Chemin_SkyrimNet>\Source\Scripts" `
-     --output ..\..\dist\Scripts SNTB_Controller.psc SNTB_PlayerAlias.psc
+     --import "..\..\tools\vanilla_stubs;.;<PapyrusUtil>\Scripts\Source;<STR>\scripts\source;<SkyrimNet 1.4.2>\Source\Scripts" `
+     --output ..\..\build\scripts SNTB_Controller.psc SNTB_PlayerAlias.psc
    ```
+3. **Déployer** : copier `build\scripts\*.pex` → `dist\Scripts\`, puis `dist\` → `mods\SkyrimNet Together Bridge\`.
+
+## Tests
+
+- `python -B tools\check_proximity_offline.py` — logique du filtre de proximité (16 assertions, aucun socket).
+- `python -B tools\diag_identity.py "<...>\SkyrimNet-*.db"` — diagnostic de la clé d'identité des acteurs (lecture seule).
 
 ## Licence
 Distribué sous licence **MIT** — libre d'utilisation, d'audit, de modification et de redistribution.

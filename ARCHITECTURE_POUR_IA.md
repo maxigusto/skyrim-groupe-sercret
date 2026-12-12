@@ -68,6 +68,12 @@ Ce document est conçu pour permettre à n'importe quel **agent IA** (Claude, GP
      - Dans `bridge_daemon.py` (`compute_audibility` / `is_actor_near`), le daemon croise `remote_count` de `SkyrimNetTogetherState.json` (0 = avatar de l'ami absent de la cellule) **et** la distance du PNJ via `fetch_skyrimnet_nearby_characters` (routes 1.4.2 + fallback 1.3.1). Les erreurs et noms introuvables sont **fail-open** (on entend), pour ne jamais couper un dialogue valide.
      - Le verdict est **propagé au pair** dans le payload `/sync-dialogue` (`audible`, `heard_npc`, `hear_distance_m`) : les deux PC appliquent la même décision, et aucun WAV n'est joint si personne n'entend.
      - Dans `SNTB_Controller.psc` (`IsConversationWithinHearRange`), `kPlayer.GetDistance(remoteActor)` revérifie nativement la distance avant tout `Debug.Notification` ou `RegisterDialogueToListener`.
+6. **Identité des acteurs : cle STABLE inter-PC (jamais le `form_id` brut)** :
+   - Le `form_id` dépend du load order : il **diffère entre le PC hôte et celui du pote**. Ne jamais l'utiliser comme cle de données partagées.
+   - Utiliser `SkyrimNetApi.GetEntityUUID(Actor)` (hex majuscule, unique, stable, disponible dès SkyrimNet 1.3.1). Vérifié sur une base réelle : **25 UUID pour 25 acteurs, 0 doublon**.
+   - `DecorateNpcOpinions` lit désormais `SNTB_Op_<UUID>` avec **repli** sur `SNTB_Op_<nom>` (rétrocompatibilité des données déjà écrites).
+   - Raison mesurée (base réelle) : sans UUID, **3 collisions de noms** — `Garde de Blancherive` (2 acteurs : form 112451 / 112455), `Poulet` (3 acteurs), `Unknown` (3 acteurs) — qui fusionneraient les opinions de PNJ différents.
+
    - **La mémoire reste partagée** : un dialogue hors de portée n'est pas affiché ni joué, mais il est **toujours journalisé** (`add_dialogue` + `UpdateSharedHistory`) pour que le PNJ s'en souvienne si un autre joueur vient lui parler plus tard.
    - Mettre `hear_distance_m` à `0` désactive complètement le filtre de proximité.
 
