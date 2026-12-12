@@ -312,10 +312,25 @@ Int Function UpdateSharedHistory(String historyBlock)
     Return 0
 EndFunction
 
-; Met a jour le bloc d'opinions par joueur pour un PNJ donne
-Int Function UpdateNpcOpinions(String npcName, String opinionsBlock)
-    StorageUtil.SetStringValue(None, "SNTB_Op_" + npcName, opinionsBlock)
-    JsonUtil.SetStringValue(STATE_JSON, "op_" + npcName, opinionsBlock)
+; Met a jour le bloc d'opinions par joueur pour un PNJ donne.
+; npcKey peut etre un UUID SkyrimNet (recommande, cle stable inter-PC) OU un nom de PNJ.
+; Si un nom est fourni, on resout l'acteur pour ecrire aussi sous son UUID : le decorateur lit l'UUID en priorite.
+Int Function UpdateNpcOpinions(String npcKey, String opinionsBlock)
+    String keyUsed = npcKey
+    Actor npcActor = SkyrimNetApi.FindActorByName(npcKey)
+    If npcActor
+        String uid = SkyrimNetApi.GetEntityUUID(npcActor)
+        If uid != ""
+            keyUsed = uid
+        EndIf
+    EndIf
+    StorageUtil.SetStringValue(None, "SNTB_Op_" + keyUsed, opinionsBlock)
+    JsonUtil.SetStringValue(STATE_JSON, "op_" + keyUsed, opinionsBlock)
+    ; On ecrit aussi sous le nom quand il differe, pour les outils/UI qui listent par nom
+    If npcKey != keyUsed
+        StorageUtil.SetStringValue(None, "SNTB_Op_" + npcKey, opinionsBlock)
+        JsonUtil.SetStringValue(STATE_JSON, "op_" + npcKey, opinionsBlock)
+    EndIf
     JsonUtil.Save(STATE_JSON, False)
     Return 0
 EndFunction

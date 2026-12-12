@@ -412,6 +412,32 @@ def db_watcher_loop(state: CoopState, stop_event: threading.Event):
 
 SEEN_MEM_HASHES = set()
 OVERLAY_HASHES = {}
+# Idempotence /mj-ai : evite 2 appels LLM factures sur un double-clic ou un retry reseau (TTL 10 min)
+MJ_REQUEST_CACHE = {}
+MJ_REQUEST_TTL = 600.0
+
+
+def _mj_cache_get(request_id):
+    if not request_id:
+        return None
+    rec = MJ_REQUEST_CACHE.get(request_id)
+    if not rec:
+        return None
+    ts, result = rec
+    if time.time() - ts > MJ_REQUEST_TTL:
+        MJ_REQUEST_CACHE.pop(request_id, None)
+        return None
+    return result
+
+
+def _mj_cache_put(request_id, result):
+    if not request_id:
+        return
+    MJ_REQUEST_CACHE[request_id] = (time.time(), result)
+    # Purge des entrees expirees (cache volontairement petit)
+    now = time.time()
+    for k in [k for k, (ts, _) in MJ_REQUEST_CACHE.items() if now - ts > MJ_REQUEST_TTL]:
+        MJ_REQUEST_CACHE.pop(k, None)
 
 
 def overlay_watcher_loop(state: CoopState, stop_event: threading.Event):
@@ -1047,7 +1073,12 @@ def make_handler(state: CoopState):
                     return
                 if state.cfg.get("role") == "client" and not data.get("_forwarded"):
                     fwd = {"source_player": sender, "target_npc": target_npc, "message": message, "_forwarded": True}
-                    send_to_peer_async(state.cfg, "/remote-talk", fwd)
+                    # Envoi SYNCHRONE : on remonte le vrai resultat au lieu d'annoncer un succes aveugle
+                    ok = send_to_peer(state.cfg, "/remote-talk", fwd)
+                    if not ok:
+                        self._send_json(502, {"ok": False, "relayed_to_host": False,
+                                              "error": "hote injoignable (verifie l'IP Tailscale/LAN et le port 8765)"})
+                        return
                     self._send_json(200, {"ok": True, "relayed_to_host": True})
                     return
                 # Cote Hote : declenche le vrai PNJ via notre quete Papyrus SNTB_Controller !
@@ -1079,6 +1110,10 @@ def make_handler(state: CoopState):
                 thought = data.get("thought", "")
                 if npc and thought:
                     call_sntb_async(state.cfg, "InjectNpcThought", [npc, thought])
+                    # Anti-boucle : si un pair nous l'a transmis, on ne le renvoie pas (sinon A <-> B infini)
+                    if not data.get("_forwarded"):
+                        send_to_peer_async(state.cfg, "/mj-thought",
+                                           {"npc": npc, "thought": thought, "_forwarded": True})
                 self._send_json(200, {"ok": True})
                 return
 
@@ -1203,7 +1238,16 @@ def make_handler(state: CoopState):
                 if not order:
                     self._send_json(400, {"ok": False, "error": "missing order"})
                     return
+                # Idempotence : meme request_id (ou defaut derive de l'ordre) => on renvoie le resultat cache
+                request_id = str(data.get("request_id") or hashlib.sha256(order.encode("utf-8")).hexdigest()[:16])
+                cached = _mj_cache_get(request_id)
+                if cached is not None:
+                    print(f"[MJ] requete deja traitee ({request_id}) -> retour du cache (aucun nouvel appel LLM)")
+                    self._send_json(200, dict(cached, cached_replay=True))
+                    return
                 res = run_mj_ai_order(state, order, no_spoiler=no_spoiler, speak_narrator=speak_narrator)
+                if res.get("ok"):
+                    _mj_cache_put(request_id, res)
                 self._send_json(200 if res.get("ok") else 500, res)
                 return
 
