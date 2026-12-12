@@ -1,0 +1,19 @@
+{
+  "role": "client",
+  "sync_mode": "option_a",
+  "player_name": "NomDeTonPerso",
+  "player_description": "Aventurier voyageant avec son groupe.",
+  "peer_url": "",
+  "peer_urls": [
+    "http://100.x.y.z:8765"
+  ],
+  "listen_host": "0.0.0.0",
+  "listen_port": 8765,
+  "skyrimnet_url": "http://127.0.0.1:8080",
+  "skyrimnet_overwrite_dir": "C:\\ModOrganizer2\\overwrite\\SKSE\\Plugins\\SkyrimNet",
+  "storage_util_dir": "C:\\ModOrganizer2\\overwrite\\SKSE\\Plugins\\StorageUtilData",
+  "play_remote_audio": true,
+  "poll_interval_sec": 0.6,
+  "max_shared_history": 15,
+  "mj_model": "deepseek/deepseek-v3.2"
+}

@@ -1,0 +1,77 @@
+# SkyrimNet Together Bridge (Open-Source — MIT)
+
+Pont multijoueur natif et boîte à outils JDR reliant **Skyrim Together Reborn (STR 1.8.4)** et **SkyrimNet (1.3.1+)** sur **Skyrim Special Edition (`1.7.104.0` / SKSE `2.3.1`)**.
+
+> **Pour les agents IA (Claude, ChatGPT, Gemini, Cursor, Antigravity...)** : lisez en priorité **[ARCHITECTURE_POUR_IA.md](./ARCHITECTURE_POUR_IA.md)** qui documente l'intégralité des flux binaires, scripts Papyrus, contraintes Inja, schémas SQLite et endpoints HTTP.
+
+---
+
+## Fonctionnalités principales
+
+1. **Détection temps réel des joueurs humains en jeu (`SNTB_Controller.psc`)** :
+   - Scanne les acteurs proches via `SkyrimTogetherUtils.IsRemotePlayer(Actor)`, résout leur vrai nom (`GetDisplayName` → `GetLeveledActorBase().GetName()`), leur race et leur distance en mètres.
+   - **Anti-Hijack IA** : ajoute automatiquement les avatars des autres joueurs à `SNTB_RemotePlayerFaction` et `SkyrimNet_ActorBlacklistFaction` (`0x0012DB` dans `SkyrimNet.esp`) + filtre YAML `remote_players_dont_speak.yaml`.
+2. **Injection native dans les prompts SkyrimNet (`maxence.skyrimnet_together`)** :
+   - Décorateurs Papyrus `sntb_coop_players(actorUUID)` et `sntb_npc_opinions(actorUUID)` injectés dans les templates Inja des PNJ.
+   - Règles de **débat de groupe** (`0140_together_coop_rules.prompt`) : les PNJ distinguent chaque joueur humain, arbitrent leurs arguments et respectent les jets de dés.
+3. **Synchronisation bidirectionnelle multi-joueurs (`bridge_daemon.py`)** :
+   - **Dialogues + HUD in-game + Relais vocal PocketTTS natif (sans Discord, zéro double appel LLM)** : surveille SQLite `events` (0,6 s), affiche `[PNJ] ...` en jeu et génère la **vraie voix PocketTTS** du PNJ sur les PC des amis via `/test?api=tts` + `/test?api=audio`.
+   - **Persistance JDR longue durée** : synchronise automatiquement les souvenirs (`memories`), journaux PNJ (`diary_entries`), bios dynamiques & scénarios (`overlay/prompts/`) et le Lore Mondial (`AddWorldKnowledge`).
+   - Supporte **2, 3, 4+ joueurs** (`peer_urls`) ainsi que le mode **Option B** (cerveau unique sur l'hôte).
+4. **Logiciel Graphique Autonome (`coop_launcher_gui.py`)** :
+   - 100 % bibliothèque standard Python (`tkinter`), zéro dépendance `pip`.
+   - 4 onglets : **Tableau de Bord**, **Configuration & Réseau** (détection IP LAN/Tailscale, pare-feu 1 clic), **JDR & Dés (`d20`)**, et **🧙 Maître du Jeu IA** (lit l'état de la partie, crée quêtes et intentions secrètes avec mode *Sans Spoiler*, multi-modèles OpenRouter).
+
+---
+
+## Structure du dépôt
+
+```text
+SkyrimNet_Together_Bridge_Mod/
+├── LICENSE                          # Licence MIT (100 % open-source)
+├── README.md                        # Présentation générale
+├── ARCHITECTURE_POUR_IA.md          # Spécification technique complète pour agents IA
+├── DOC_MODLIST_ET_ARCHITECTURE.md   # Modlist complète (23 mods) & notes de compatibilité
+├── PROMPT_MJ_IA.md                  # Prompt système MJ autonome réutilisable
+├── src/
+│   ├── papyrus/
+│   │   ├── SNTB_Controller.psc      # Quête contrôleur Papyrus (scan STR, décorateurs, pont HTTP)
+│   │   └── SNTB_PlayerAlias.psc     # Alias joueur (recharge au chargement d'une sauvegarde)
+│   ├── skyrimnet_external/
+│   │   └── maxence.skyrimnet_together/
+│   │       ├── manifest.json
+│   │       ├── filters/remote_players_dont_speak.yaml
+│   │       └── prompts/submodules/...
+│   ├── daemon/
+│   │   ├── bridge_daemon.py         # Démon HTTP/SQLite/Overlay/PocketTTS/MJ IA (:8765)
+│   │   ├── coop_launcher_gui.py     # Interface graphique complète (tkinter)
+│   │   ├── config.example.json      # Exemple de configuration sans données privées
+│   │   └── SkyrimNet_Coop_Launcher.bat
+│   └── stserver_lua/
+│       └── SkyrimNetBridge/         # Module Lua optionnel pour SkyrimTogetherServer
+├── tools/
+│   ├── build_esp.py                 # Générateur Python pur de SkyrimNetTogetherBridge.esp (ESL)
+│   ├── TESV_Papyrus_Flags.flg       # Flags compilateur Papyrus
+│   ├── caprica/Caprica.exe          # Compilateur Papyrus open-source
+│   └── vanilla_stubs/               # Stubs minimaux Skyrim SE pour compilation hors Creation Kit
+└── dist/                            # Binaires compilés prêts pour MO2 (.esp + .pex)
+```
+
+---
+
+## Recompiler le mod depuis les sources
+
+1. **Régénérer `SkyrimNetTogetherBridge.esp`** (Python 3 standard uniquement) :
+   ```powershell
+   python tools\build_esp.py
+   ```
+2. **Recompiler les scripts Papyrus (`.psc` → `.pex`) avec Caprica** :
+   ```powershell
+   cd src\papyrus
+   ..\..\tools\caprica\Caprica.exe --game skyrim --flags ..\..\tools\TESV_Papyrus_Flags.flg `
+     --import "..\..\tools\vanilla_stubs;.;<Chemin_STR>\scripts\source;<Chemin_PapyrusUtil>\Scripts\Source;<Chemin_SkyrimNet>\Source\Scripts" `
+     --output ..\..\dist\Scripts SNTB_Controller.psc SNTB_PlayerAlias.psc
+   ```
+
+## Licence
+Distribué sous licence **MIT** — libre d'utilisation, d'audit, de modification et de redistribution.

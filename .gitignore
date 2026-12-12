@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+coop_state.json
+_remote_tts.wav
+config.json
+!config.example.json
+Providers.yaml
+*.key
+*.env
+build/

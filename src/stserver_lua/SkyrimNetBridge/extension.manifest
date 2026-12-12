@@ -1,0 +1,7 @@
+[Resource]
+name = "SkyrimNetBridge"
+version = 1.0.0
+apiset = 1.0.0
+description = "Journalise les connexions joueurs pour la passerelle Skyrim Together <-> SkyrimNet"
+author = "Maxence"
+entrypoint = "main.lua"

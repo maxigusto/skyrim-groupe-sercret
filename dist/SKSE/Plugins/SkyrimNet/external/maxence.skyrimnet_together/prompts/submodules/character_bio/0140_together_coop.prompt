@@ -1,0 +1,15 @@
+{# SkyrimNet Together Bridge - Contexte dynamique multijoueur (Inja natif) #}
+{% if render_mode == "full" or render_mode == "thoughts" or render_mode == "transform" %}
+{% if actorUUID and actorUUID != 0 %}
+{% set _coop_party = sntb_coop_players(actorUUID) %}
+{% if _coop_party and _coop_party != "" %}
+## Compagnons d'aventure (Multijoueur Coop)
+{{ _coop_party }}
+{% endif %}
+{% set _npc_ops = sntb_npc_opinions(actorUUID) %}
+{% if _npc_ops and _npc_ops != "" %}
+### Tes relations distinctes avec chaque aventurier
+{{ _npc_ops }}
+{% endif %}
+{% endif %}
+{% endif %}

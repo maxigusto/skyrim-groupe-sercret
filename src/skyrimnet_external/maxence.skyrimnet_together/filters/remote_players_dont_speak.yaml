@@ -1,0 +1,5 @@
+kind: actor
+name: Skyrim Together remote players never speak as AI
+description: Empeche SkyrimNet de traiter les avatars des autres joueurs humains (Skyrim Together Reborn) comme des PNJ IA.
+FactionBlacklist:
+  - SNTB_RemotePlayerFaction
