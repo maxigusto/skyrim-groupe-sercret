@@ -62,6 +62,14 @@ Ce document est conçu pour permettre à n'importe quel **agent IA** (Claude, GP
      1. `GET /config?api=nearby-characters` *(fallback `1.3.1`: `/test?api=nearby-characters`)* → récupère `actorUUID` (ou `uuid`) correspondant au `name` du PNJ.
      2. `POST /config?api=test-tts` *(fallback `1.3.1`: `/test?api=tts`)* avec `{"text": "...", "actorUUID": "<uuid>", "character_uuid": "<uuid>"}` → renvoie `{"audio_id": "tts_..."}`.
      3. `GET /audio?api=stream&id=tts_...` *(fallback `1.3.1`: `/test?api=audio&id=tts_...`, ou lecture directe `POST /audio?api=play`)* → renvoie un flux `audio/wav` (`RIFF`) pur, joué immédiatement via `winsound.PlaySound`.
+5. **Proximité spatiale & Atténuation 3D du volume (`hear_distance_m`, défaut `20 m` = `1400` unités Skyrim, `1 m ≈ 70` unités)** :
+   - **Important — unités** : l'API `nearby-characters` de SkyrimNet renvoie déjà des **MÈTRES** (ex. `22.92 meters away`, vérifié dans `logs/openrouter_input.log`). La conversion `1 m ≈ 70 unités` ne concerne que Papyrus (`GetDistance`), pas le JSON HTTP.
+   - **Double filtre Python + Papyrus `GetDistance`** :
+     - Dans `bridge_daemon.py` (`compute_audibility` / `is_actor_near`), le daemon croise `remote_count` de `SkyrimNetTogetherState.json` (0 = avatar de l'ami absent de la cellule) **et** la distance du PNJ via `fetch_skyrimnet_nearby_characters` (routes 1.4.2 + fallback 1.3.1). Les erreurs et noms introuvables sont **fail-open** (on entend), pour ne jamais couper un dialogue valide.
+     - Le verdict est **propagé au pair** dans le payload `/sync-dialogue` (`audible`, `heard_npc`, `hear_distance_m`) : les deux PC appliquent la même décision, et aucun WAV n'est joint si personne n'entend.
+     - Dans `SNTB_Controller.psc` (`IsConversationWithinHearRange`), `kPlayer.GetDistance(remoteActor)` revérifie nativement la distance avant tout `Debug.Notification` ou `RegisterDialogueToListener`.
+   - **La mémoire reste partagée** : un dialogue hors de portée n'est pas affiché ni joué, mais il est **toujours journalisé** (`add_dialogue` + `UpdateSharedHistory`) pour que le PNJ s'en souvienne si un autre joueur vient lui parler plus tard.
+   - Mettre `hear_distance_m` à `0` désactive complètement le filtre de proximité.
 
 ---
 

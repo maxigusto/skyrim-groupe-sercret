@@ -17,6 +17,8 @@ Pont multijoueur natif et boîte à outils JDR reliant **Skyrim Together Reborn 
 3. **Synchronisation bidirectionnelle multi-joueurs (`bridge_daemon.py`)** :
    - **Dialogues + HUD in-game + Relais vocal PocketTTS natif (sans Discord, zéro double appel LLM)** : surveille SQLite `events` (0,6 s), affiche `[PNJ] ...` en jeu et génère la **vraie voix PocketTTS** du PNJ sur les PC des amis via `/test?api=tts` + `/test?api=audio`.
    - **Persistance JDR longue durée** : synchronise automatiquement les souvenirs (`memories`), journaux PNJ (`diary_entries`), bios dynamiques & scénarios (`overlay/prompts/`) et le Lore Mondial (`AddWorldKnowledge`).
+   - **Filtre de proximité (`hear_distance_m`, `20 m` par défaut)** : vous n'entendez (HUD + voix PocketTTS) que les dialogues qui se passent réellement à portée ; une conversation à l'autre bout de la ville reste silencieuse mais demeure dans la mémoire partagée des PNJ. `0` désactive le filtre.
+
    - Supporte **2, 3, 4+ joueurs** (`peer_urls`) ainsi que le mode **Option B** (cerveau unique sur l'hôte).
 4. **Logiciel Graphique Autonome (`coop_launcher_gui.py`)** :
    - 100 % bibliothèque standard Python (`tkinter`), zéro dépendance `pip`.
