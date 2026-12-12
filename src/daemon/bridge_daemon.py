@@ -559,6 +559,22 @@ def resolve_heard_npc_name(speaker, listener, src_p, cfg=None):
     return spn
 
 
+def _api_distance_to_meters(cfg, raw_distance):
+    """L'API nearby-characters renvoie des UNITES DE JEU (~70 unites = 1 m), alors que les prompts
+    affiches par SkyrimNet sont deja convertis en metres (ex: 22.92 meters away).
+    On divise donc par 'skyrimnet_distance_divisor' (defaut 70) pour comparer a hear_distance_m."""
+    try:
+        div = float(cfg.get("skyrimnet_distance_divisor", 70.0) or 70.0)
+    except (TypeError, ValueError):
+        div = 70.0
+    if div <= 0:
+        div = 1.0
+    try:
+        return float(raw_distance) / div
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def is_actor_near(cfg, actor_name, max_dist_m):
     """True si le PNJ de ce nom est a moins de max_dist_m metres du joueur local.
     Strategie fail-OPEN : toute erreur / nom introuvable => audible (on ne coupe jamais un dialogue valide).
@@ -583,10 +599,9 @@ def is_actor_near(cfg, actor_name, max_dist_m):
         return True
     for c in chars:
         if _norm_name(c.get("name")) == target:
-            try:
-                return float(c.get("distance", 0)) <= max_dist_m
-            except (TypeError, ValueError):
-                return True
+            dist_m = _api_distance_to_meters(cfg, c.get("distance", 0))
+            print(f"[PROXIMITE] '{actor_name}' : {c.get('distance')} unites = {dist_m:.1f} m (portee {max_dist_m:.0f} m)")
+            return dist_m <= max_dist_m
     # 3) PNJ absent de la liste : il est peut-etre hors top-N => fail-open explicite
     print(f"[PROXIMITE] '{actor_name}' introuvable dans nearby-characters -> fail-open (audible)")
     return True

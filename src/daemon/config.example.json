@@ -16,6 +16,7 @@
   "storage_util_dir": "C:\\ModOrganizer2\\overwrite\\SKSE\\Plugins\\StorageUtilData",
   "play_remote_audio": true,
   "hear_distance_m": 20.0,
+  "skyrimnet_distance_divisor": 70,
   "poll_interval_sec": 0.6,
   "max_shared_history": 15,
   "mj_model": "deepseek/deepseek-v3.2"

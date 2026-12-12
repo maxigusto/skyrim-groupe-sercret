@@ -109,10 +109,16 @@ if (Test-Path $COOP) {
 }
 if ($opinionsExist) {
     Ok 'des opinions existent dans coop_state.json'
-    if ($opSeen) { Ok "'Tes relations distinctes' PRESENT dans les prompts => correctif UUID ACTIF" }
-    else {
+    $promptTime = if (Test-Path $OR_LOG) { (Get-Item $OR_LOG).LastWriteTime } else { $null }
+    $opinionTime = if (Test-Path $COOP) { (Get-Item $COOP).LastWriteTime } else { $null }
+    if ($opSeen) {
+        Ok "'Tes relations distinctes' PRESENT dans les prompts => correctif UUID ACTIF"
+    } elseif ($promptTime -and $opinionTime -and $opinionTime -gt $promptTime) {
+        Warn "opinion creee APRES le dernier prompt envoye : test inconclusif"
+        Hint "parle a ce PNJ en jeu, puis relance ce script"
+    } else {
         Ko "'Tes relations distinctes' ABSENT alors que des opinions existent"
-        Hint "relance une partie avec le nouveau pex, puis reparle au PNJ concerne"
+        Hint "le decorateur ne trouve pas la cle : verifie que le .pex installe est bien le nouveau"
     }
 } else {
     Warn 'aucune opinion creee : test decisif impossible pour le moment'

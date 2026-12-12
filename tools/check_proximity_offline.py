@@ -51,12 +51,14 @@ def main():
     original = b.fetch_skyrimnet_nearby_characters
     try:
         for label, chars, name, dist, expected in [
-            ("PNJ a 6.11 m", [{"name": "Hulda", "distance": 6.11}], "Hulda", 20, True),
-            ("PNJ a 45 m", [{"name": "Hulda", "distance": 45.0}], "Hulda", 20, False),
-            ("PNJ inconnu (fail-open)", [{"name": "Autre", "distance": 3.0}], "Garde X", 20, True),
+            ("PNJ a 6.11 m (428 unites)", [{"name": "Hulda", "distance": 428.0}], "Hulda", 20, True),
+            ("PNJ a 45 m (3150 unites)", [{"name": "Hulda", "distance": 3150.0}], "Hulda", 20, False),
+            ("PNJ a 22.9 m (1603 unites)", [{"name": "Hulda", "distance": 1603.0}], "Hulda", 20, False),
+            ("PNJ a 19 m (1330 unites)", [{"name": "Hulda", "distance": 1330.0}], "Hulda", 20, True),
+            ("PNJ inconnu (fail-open)", [{"name": "Autre", "distance": 210.0}], "Garde X", 20, True),
             ("liste vide (fail-open)", [], "Hulda", 20, True),
-            ("filtre desactive", [{"name": "Hulda", "distance": 999.0}], "Hulda", 0, True),
-            ("insensible a la casse", [{"name": "HULDA", "distance": 8.0}], "hulda", 20, True),
+            ("filtre desactive", [{"name": "Hulda", "distance": 69930.0}], "Hulda", 0, True),
+            ("insensible a la casse", [{"name": "HULDA", "distance": 560.0}], "hulda", 20, True),
         ]:
             b.fetch_skyrimnet_nearby_characters = (lambda u, timeout=2.5, c=chars: c)
             check(label, b.is_actor_near(cfg, name, dist), expected)
