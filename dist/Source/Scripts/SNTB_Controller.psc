@@ -184,17 +184,50 @@ Actor Function FindRemotePlayerActor(String preferredName)
     Return closest
 EndFunction
 
+; Regle la portee d'ecoute maximale en metres (0 ou negatif = illimite ; 1m = 70 unites Skyrim)
+Int Function SetHearDistanceMeters(Float meters)
+    If meters <= 0.0
+        StorageUtil.SetFloatValue(None, "SNTB_MaxHearUnits", 0.0)
+    Else
+        StorageUtil.SetFloatValue(None, "SNTB_MaxHearUnits", meters * 70.0)
+    EndIf
+    Return 0
+EndFunction
+
+; Verification native Papyrus GetDistance : elimine aussi le piege de 2 gardes du meme nom dans 2 villes differentes
+Bool Function IsConversationWithinHearRange(Actor remoteActor, Actor npcActor)
+    Float maxUnits = StorageUtil.GetFloatValue(None, "SNTB_MaxHearUnits", 1400.0)
+    If maxUnits <= 0.0
+        Return True
+    EndIf
+    Actor kPlayer = Game.GetPlayer()
+    If !kPlayer
+        Return False
+    EndIf
+    ; Si l'avatar du pote n'est meme pas dans la zone locale (< 57m), la discussion a lieu ailleurs !
+    If !remoteActor || remoteActor == kPlayer
+        Return False
+    EndIf
+    If kPlayer.GetDistance(remoteActor) <= maxUnits
+        Return True
+    EndIf
+    If npcActor && kPlayer.GetDistance(npcActor) <= maxUnits
+        Return True
+    EndIf
+    Return False
+EndFunction
+
 ; Appele quand un joueur distant parle a un PNJ.
 ; - triggerAiReply = True  (Option B - Cerveau Unique) : force le PNJ a repondre au pote !
-; - triggerAiReply = False (Option A - Chacun sa cle)  : enregistre juste l'echange en memoire.
+; - triggerAiReply = False (Option A - Chacun sa cle)  : enregistre juste l'echange en memoire si a portee d'ecoute.
 Int Function SyncRemotePlayerSpeech(String remotePlayerName, String targetNpcName, String messageText, Bool triggerAiReply)
     Actor targetNpc = SkyrimNetApi.FindActorByName(targetNpcName)
     Actor remoteActor = FindRemotePlayerActor(remotePlayerName)
-    If !remoteActor
-        remoteActor = SkyrimNetApi.FindActorByName(remotePlayerName)
-    EndIf
 
     If triggerAiReply && targetNpc
+        If !remoteActor
+            remoteActor = SkyrimNetApi.FindActorByName(remotePlayerName)
+        EndIf
         String localName = Game.GetPlayer().GetDisplayName()
         String narration = remotePlayerName + " s'adresse directement a " + targetNpcName + " et lui dit : \"" + messageText + "\""
         If remoteActor
@@ -206,16 +239,23 @@ Int Function SyncRemotePlayerSpeech(String remotePlayerName, String targetNpcNam
             Return SkyrimNetApi.DirectNarration(narration, targetNpc, Game.GetPlayer())
         EndIf
     Else
+        If !IsConversationWithinHearRange(remoteActor, targetNpc)
+            Return 0
+        EndIf
         String persist = remotePlayerName + " a dit a " + targetNpcName + " : \"" + messageText + "\""
         Debug.Notification("[" + remotePlayerName + " -> " + targetNpcName + "] " + messageText)
         Return SkyrimNetApi.RegisterPersistentEvent(persist, remoteActor, targetNpc)
     EndIf
 EndFunction
 
-; Appele pour synchroniser une replique de PNJ generee sur l'autre PC dans la memoire locale.
+; Appele pour synchroniser une replique de PNJ generee sur l'autre PC dans la memoire locale (si a portee d'ecoute).
 Int Function RelayNpcReply(String npcName, String addressedPlayerName, String replyText)
     Actor npcActor = SkyrimNetApi.FindActorByName(npcName)
-    Actor listenerActor = FindRemotePlayerActor(addressedPlayerName)
+    Actor remotePlayer = FindRemotePlayerActor(addressedPlayerName)
+    If !IsConversationWithinHearRange(remotePlayer, npcActor)
+        Return 0
+    EndIf
+    Actor listenerActor = remotePlayer
     If !listenerActor
         listenerActor = SkyrimNetApi.FindActorByName(addressedPlayerName)
     EndIf
