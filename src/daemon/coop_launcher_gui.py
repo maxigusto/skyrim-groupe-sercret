@@ -433,6 +433,28 @@ class CoopLauncherApp:
         self.lbl_dice_res = tk.Label(dice_card, text="", bg=CARD, fg=AMBER, font=("Segoe UI", 9, "bold"))
         self.lbl_dice_res.pack(anchor="w", pady=(4, 0))
 
+        # Opinions PNJ par joueur (memes champs que le tableau de bord web)
+        op_card = tk.Frame(p, bg=CARD, padx=14, pady=8)
+        op_card.pack(fill="x", padx=8, pady=(0, 6))
+        tk.Label(op_card, text="⚖ Opinion d'un PNJ par joueur (clé stable UUID)", bg=CARD, fg="#bfdbfe", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        orow = tk.Frame(op_card, bg=CARD)
+        orow.pack(fill="x", pady=(6, 0))
+        self.ent_op_npc = self._make_entry(orow, width=14)
+        self.ent_op_npc.insert(0, "Hulda")
+        self.ent_op_npc.pack(side="left", padx=(0, 6))
+        self.ent_op_player = self._make_entry(orow, width=12)
+        self.ent_op_player.insert(0, self.cfg.get("player_name", ""))
+        self.ent_op_player.pack(side="left", padx=(0, 6))
+        tk.Label(orow, text="Δ:", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(side="left")
+        self.ent_op_delta = self._make_entry(orow, width=4)
+        self.ent_op_delta.insert(0, "10")
+        self.ent_op_delta.pack(side="left", padx=(2, 6))
+        self.ent_op_note = self._make_entry(orow, width=26)
+        self.ent_op_note.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self._make_btn(orow, "⚖ Appliquer", self.send_opinion, bg="#b45309").pack(side="left")
+        self.lbl_op_res = tk.Label(op_card, text="", bg=CARD, fg=AMBER, font=("Segoe UI", 9, "bold"))
+        self.lbl_op_res.pack(anchor="w", pady=(4, 0))
+
         # World Lore + MJ Narrator + MJ Thought row
         tools = tk.Frame(p, bg=BG)
         tools.pack(fill="x", padx=8, pady=(0, 6))
@@ -680,6 +702,9 @@ class CoopLauncherApp:
         if hasattr(self, "ent_token"):
             self.ent_token.delete(0, "end")
             self.ent_token.insert(0, str(self.cfg.get("auth_token", "")))
+        if hasattr(self, "ent_op_player"):
+            self.ent_op_player.delete(0, "end")
+            self.ent_op_player.insert(0, str(self.cfg.get("player_name", "")))
 
     def browse_overwrite(self):
         d = filedialog.askdirectory(title="Sélectionne le dossier 'overwrite' de ton Mod Organizer 2")
@@ -865,6 +890,30 @@ class CoopLauncherApp:
             col = GREEN if "REUSSITE" in v else RED
             self.lbl_dice_res.configure(text=f"Résultat ({skill}) : d20={raw} ({'+'+str(bonus) if bonus>=0 else bonus}) → {tot}/20 — {v}", fg=col)
             self._log(f"[D20 {skill}] {tot}/20 ({v}) sur {npc or 'Groupe'}")
+        except Exception as e:
+            messagebox.showerror("Passerelle hors ligne", f"Démarre d'abord la passerelle.\n({e})")
+
+    def send_opinion(self):
+        npc = self.ent_op_npc.get().strip()
+        player = self.ent_op_player.get().strip()
+        if not npc or not player:
+            messagebox.showwarning("Champs manquants", "Renseigne le nom du PNJ et celui du joueur.")
+            return
+        try:
+            delta = int(self.ent_op_delta.get().strip() or 0)
+        except ValueError:
+            delta = 0
+        note = self.ent_op_note.get().strip()
+        port = self.cfg.get("listen_port", 8765)
+        try:
+            http_post_json(
+                f"http://127.0.0.1:{port}/opinion",
+                {"npc": npc, "player": player, "delta": delta, "note": note},
+            )
+            self.ent_op_note.delete(0, "end")
+            lbl = "Amical" if delta >= 20 else ("Hostile/Mefiant" if delta <= -20 else "ajustee")
+            self.lbl_op_res.configure(text=f"✔ Opinion de {npc} sur {player} {lbl} ({delta:+d})")
+            self._log(f"[OPINION] {npc} -> {player} : {delta:+d} ({note or 'sans raison'})")
         except Exception as e:
             messagebox.showerror("Passerelle hors ligne", f"Démarre d'abord la passerelle.\n({e})")
 

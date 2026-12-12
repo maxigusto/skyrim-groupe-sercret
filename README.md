@@ -22,7 +22,8 @@ Pont multijoueur natif et boîte à outils JDR reliant **Skyrim Together Reborn 
    - Supporte **2, 3, 4+ joueurs** (`peer_urls`) ainsi que le mode **Option B** (cerveau unique sur l'hôte).
 4. **Logiciel Graphique Autonome (`coop_launcher_gui.py`)** :
    - 100 % bibliothèque standard Python (`tkinter`), zéro dépendance `pip`.
-   - 4 onglets : **Tableau de Bord**, **Configuration & Réseau** (détection IP LAN/Tailscale, pare-feu 1 clic), **JDR & Dés (`d20`)**, et **🧙 Maître du Jeu IA** (lit l'état de la partie, crée quêtes et intentions secrètes avec mode *Sans Spoiler*, multi-modèles OpenRouter).
+   - 4 onglets : **Tableau de Bord**, **Configuration & Réseau** (détection IP LAN/Tailscale, pare-feu 1 clic, token partagé, portée d'écoute), **JDR & Dés (`d20`)** (fil de discussion, **opinions PNJ par joueur**, jets de dés, Lore/Narrateur, pensée secrète MJ, relais Option B), et **🧙 Maître du Jeu IA** (lit l'état de la partie, crée quêtes et intentions secrètes avec mode *Sans Spoiler*, multi-modèles OpenRouter).
+   - Les mêmes outils sont aussi disponibles dans le **tableau de bord web** sur `http://127.0.0.1:8765/` (utile pour un second écran).
 
 ---
 
