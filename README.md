@@ -84,6 +84,7 @@ SkyrimNet_Together_Bridge_Mod/
 
 - `python -B tools\check_proximity_offline.py` — logique du filtre de proximité (16 assertions, aucun socket).
 - `powershell -File tools\check_security.ps1` — token partagé (401/200) + rate-limit `/mj-ai` (429).
+- `powershell -File tools\check_solo.ps1` — **diagnostic complet sans second PC** : config, `.pex` vs dernier lancement, décorateurs dans `SkyrimNet.log`, état Papyrus, test décisif des opinions par UUID, passerelle + token.
 - `python -B tools\diag_identity.py "<...>\SkyrimNet-*.db"` — diagnostic de la clé d'identité des acteurs (lecture seule).
 
 ## Licence
