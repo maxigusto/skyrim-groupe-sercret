@@ -12,6 +12,7 @@ Supporte :
 import base64
 import glob
 import hashlib
+import hmac
 import http.server
 import json
 import os
@@ -45,6 +46,11 @@ def get_hear_distance_m(cfg):
         return float(cfg.get("hear_distance_m", 20.0))
     except (TypeError, ValueError):
         return 20.0
+
+
+def _auth_token(cfg):
+    """Token partage optionnel entre les PC. Vide = pas d'authentification (usage LAN/VPN prive)."""
+    return str(cfg.get("auth_token", "") or "").strip()
 
 
 class CoopState:
@@ -186,11 +192,13 @@ def send_to_peer(cfg, endpoint, payload):
         return False
     ok_any = False
     data = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    token = _auth_token(cfg)
+    if token:
+        headers["X-Coop-Token"] = token
     for peer in peers:
         url = peer + endpoint
-        req = urllib.request.Request(
-            url, data=data, headers={"Content-Type": "application/json"}, method="POST"
-        )
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=3) as r:
                 if r.status == 200:
@@ -930,8 +938,10 @@ pre{white-space:pre-wrap;font-size:12px;background:#0c0f15;padding:10px;border-r
 </div>
 <div class="card"><h2>Etat en direct (Papyrus + Reseau)</h2><pre id="out">Chargement...</pre></div>
 <script>
+const COOP_TOKEN = "__COOP_TOKEN__";
+const AUTH_HEADERS = COOP_TOKEN ? {'X-Coop-Token': COOP_TOKEN} : {};
 async function post(ep, obj){
-  const r = await fetch(ep,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(obj)});
+  const r = await fetch(ep,{method:'POST',headers:Object.assign({'Content-Type':'application/json'},AUTH_HEADERS),body:JSON.stringify(obj)});
   return r.json();
 }
 async function sendTalk(){
@@ -953,7 +963,7 @@ async function toggleTts(){
 }
 function esc(s){ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 async function tick(){
-  const j = await (await fetch('/status')).json();
+  const j = await (await fetch('/status',{headers:AUTH_HEADERS})).json();
   document.getElementById('out').textContent = JSON.stringify(j, null, 2);
   document.getElementById('tts_toggle').checked = !!j.speak_remote_text;
   const feed = document.getElementById('chatfeed');
@@ -973,6 +983,25 @@ tick(); setInterval(tick, 1500);
 </script></body></html>"""
 
 
+def _rate_limited(cfg, bucket, key, max_per_min):
+    """Rate-limit simple en memoire, par (bucket, key). Retourne True si la requete doit etre refusee."""
+    limit = int(cfg.get("rate_limit_per_min", max_per_min) or max_per_min)
+    if limit <= 0:
+        return False
+    now = time.time()
+    with RATE_LOCK:
+        stamps = RATE_BUCKETS.setdefault((bucket, key), [])
+        stamps[:] = [t for t in stamps if now - t < 60.0]
+        if len(stamps) >= limit:
+            return True
+        stamps.append(now)
+    return False
+
+
+RATE_BUCKETS = {}
+RATE_LOCK = threading.Lock()
+
+
 def make_handler(state: CoopState):
     class BridgeHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -986,8 +1015,20 @@ def make_handler(state: CoopState):
             self.end_headers()
             self.wfile.write(body)
 
+        def _authorized(self):
+            """Token partage optionnel : si 'auth_token' est configure, il est exige sur toutes les routes
+            sauf la page de tableau de bord locale. Un pair envoie le header X-Coop-Token."""
+            expected = _auth_token(state.cfg)
+            if not expected:
+                return True
+            got = self.headers.get("X-Coop-Token", "")
+            return hmac.compare_digest(got.strip(), expected)
+
         def do_GET(self):
             if self.path == "/status":
+                if not self._authorized():
+                    self._send_json(401, {"error": "unauthorized", "hint": "header X-Coop-Token requis"})
+                    return
                 with state.lock:
                     payload = {
                         "player": state.cfg["player_name"],
@@ -1005,10 +1046,16 @@ def make_handler(state: CoopState):
                 return
             if self.path == "/mj-context":
                 # Egalement disponible en GET (le MJ IA / les agents faisaient un GET -> 404 avant)
+                if not self._authorized():
+                    self._send_json(401, {"error": "unauthorized"})
+                    return
                 self._send_json(200, {"ok": True, "context": gather_live_mj_context(state)})
                 return
             if self.path in ("/", "/index.html"):
-                b = DASHBOARD_HTML.encode("utf-8")
+                # Le tableau de bord local peut lire le token d'un pair uniquement depuis la machine elle-meme
+                is_local = self.client_address[0] in ("127.0.0.1", "::1")
+                html = DASHBOARD_HTML.replace("__COOP_TOKEN__", _auth_token(state.cfg) if is_local else "")
+                b = html.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(b)))
@@ -1024,6 +1071,10 @@ def make_handler(state: CoopState):
                 data = json.loads(raw.decode("utf-8"))
             except Exception:
                 self._send_json(400, {"error": "invalid_json"})
+                return
+            # Controle du token partage (actif seulement si 'auth_token' est configure)
+            if not self._authorized():
+                self._send_json(401, {"error": "unauthorized", "hint": "header X-Coop-Token requis"})
                 return
 
             if self.path == "/sync-dialogue":
@@ -1238,6 +1289,10 @@ def make_handler(state: CoopState):
                 if not order:
                     self._send_json(400, {"ok": False, "error": "missing order"})
                     return
+                # Protege la cle OpenRouter : plafond d'appels LLM par minute par adresse
+                if _rate_limited(state.cfg, "mj-ai", self.client_address[0], 10):
+                    self._send_json(429, {"ok": False, "error": "trop de requetes /mj-ai (limite par minute atteinte)"})
+                    return
                 # Idempotence : meme request_id (ou defaut derive de l'ordre) => on renvoie le resultat cache
                 request_id = str(data.get("request_id") or hashlib.sha256(order.encode("utf-8")).hexdigest()[:16])
                 cached = _mj_cache_get(request_id)
@@ -1276,8 +1331,12 @@ def main():
     t2 = threading.Thread(target=overlay_watcher_loop, args=(state, stop_event), daemon=True)
     t2.start()
 
+    listen_host = str(cfg.get("listen_host", "127.0.0.1") or "127.0.0.1")
+    if listen_host in ("0.0.0.0", "::") and not _auth_token(cfg):
+        print("[SECURITE] Ecoute sur toutes les interfaces SANS auth_token : le port 8765 est ouvert a tous")
+        print("          -> definis 'auth_token' dans config.json (identique sur tous les PC) ou 'listen_host' = 127.0.0.1")
     server = http.server.ThreadingHTTPServer(
-        (cfg.get("listen_host", "0.0.0.0"), int(cfg.get("listen_port", 8765))),
+        (listen_host, int(cfg.get("listen_port", 8765))),
         make_handler(state),
     )
     print(f"[READY] SkyrimNet Together Bridge actif sur http://127.0.0.1:{cfg.get('listen_port', 8765)}")

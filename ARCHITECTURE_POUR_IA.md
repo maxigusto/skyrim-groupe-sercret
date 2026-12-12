@@ -120,6 +120,11 @@ Autres endpoints `:8765` :
 - **Aucune clé API** n'est stockée dans le code ni transmise entre pairs (`/sync-*` ne transporte que du texte de jeu).
 - `read_openrouter_key_local()` lit la clé OpenRouter localement en RAM depuis `overwrite/SKSE/Plugins/SkyrimNet/config/Providers.yaml` uniquement pour les requêtes `/mj-ai` vers `https://openrouter.ai/api/v1/chat/completions`.
 - `Providers.yaml` et `config.json` personnel sont exclus par `.gitignore` et exclus du pack partageable.
+- **Token partagé (`auth_token`)** : s'il est renseigné dans `config.json` (valeur identique sur tous les PC), il est exigé sur **toutes** les routes via le header `X-Coop-Token`, sinon `401`. Le tableau de bord `GET /` reste accessible **uniquement depuis la machine locale** et y injecte le token.
+- **Écoute par défaut sur `127.0.0.1`** : pour jouer en réseau, mettre `listen_host` à `0.0.0.0` **et** définir `auth_token` (un avertissement explicite s'affiche sinon).
+- **Rate-limit** : `/mj-ai` est plafonné (`rate_limit_per_min`, défaut `10/min` par adresse) pour protéger la facture OpenRouter. Réponse `429` au-delà.
+- `dist/` ne contient qu'un `config.json` **neutre** (`NomDeTonPerso`), jamais une configuration personnelle.
+- **Identité des acteurs** : ne jamais partager un `form_id` brut entre PC (dépendant du load order) — utiliser `SkyrimNetApi.GetEntityUUID`. Voir §3.6.
 
 ---
 

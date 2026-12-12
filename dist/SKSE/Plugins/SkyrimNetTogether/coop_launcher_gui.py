@@ -70,8 +70,18 @@ def normalize_peer_url(raw):
     return s.rstrip("/")
 
 
+AUTH_TOKEN = ""  # renseigne par le GUI apres chargement de config.json
+
+
+def _auth_headers(extra=None):
+    h = dict(extra or {})
+    if AUTH_TOKEN:
+        h["X-Coop-Token"] = AUTH_TOKEN
+    return h
+
+
 def http_get_json(url, timeout=1.5):
-    req = urllib.request.Request(url)
+    req = urllib.request.Request(url, headers=_auth_headers())
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8", errors="ignore"))
 
@@ -79,7 +89,7 @@ def http_get_json(url, timeout=1.5):
 def http_post_json(url, payload, timeout=3.0):
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
-        url, data=data, headers={"Content-Type": "application/json"}, method="POST"
+        url, data=data, headers=_auth_headers({"Content-Type": "application/json"}), method="POST"
     )
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8", errors="ignore"))
@@ -126,6 +136,8 @@ class CoopLauncherApp:
         self.root.configure(bg=BG)
 
         self.cfg = load_config()
+        global AUTH_TOKEN
+        AUTH_TOKEN = str(self.cfg.get("auth_token", "") or "").strip()
         self.daemon_proc = None
         self.running = True
         self.last_detected_remote = ""
@@ -365,8 +377,14 @@ class CoopLauncherApp:
         self.ent_hear = self._make_entry(hear_frame, width=8)
         self.ent_hear.pack(side="left")
 
+        token_frame = tk.Frame(form, bg=CARD)
+        token_frame.grid(row=8, column=0, columnspan=2, sticky="w", pady=(2, 6))
+        tk.Label(token_frame, text="Token partagé de la session (identique sur tous les PC, vide = pas d'auth) :", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(0, 8))
+        self.ent_token = self._make_entry(token_frame, width=28)
+        self.ent_token.pack(side="left")
+
         act_row = tk.Frame(form, bg=CARD)
-        act_row.grid(row=8, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        act_row.grid(row=9, column=0, columnspan=2, sticky="w", pady=(10, 0))
         self._make_btn(act_row, "💾 Sauvegarder la configuration", self.save_ui_config, bg=GREEN).pack(side="left", padx=(0, 8))
         self._make_btn(act_row, "🛡 Ouvrir le Pare-feu Windows (port 8765)", self.open_firewall, bg="#4b5563").pack(side="left", padx=4)
 
@@ -659,6 +677,9 @@ class CoopLauncherApp:
         if hasattr(self, "ent_hear"):
             self.ent_hear.delete(0, "end")
             self.ent_hear.insert(0, str(self.cfg.get("hear_distance_m", 20)))
+        if hasattr(self, "ent_token"):
+            self.ent_token.delete(0, "end")
+            self.ent_token.insert(0, str(self.cfg.get("auth_token", "")))
 
     def browse_overwrite(self):
         d = filedialog.askdirectory(title="Sélectionne le dossier 'overwrite' de ton Mod Organizer 2")
@@ -696,6 +717,10 @@ class CoopLauncherApp:
                 self.cfg["hear_distance_m"] = max(0.0, float(self.ent_hear.get().strip() or 20))
             except ValueError:
                 self.cfg["hear_distance_m"] = 20.0
+        if hasattr(self, "ent_token"):
+            self.cfg["auth_token"] = self.ent_token.get().strip()
+        global AUTH_TOKEN
+        AUTH_TOKEN = str(self.cfg.get("auth_token", "") or "").strip()
 
         save_config(self.cfg)
         self._load_cfg_into_ui()
