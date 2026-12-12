@@ -129,51 +129,32 @@ String Function DecorateCoopPlayers(Actor akActor) Global
     Return result
 EndFunction
 
-; Cle d'identite STABLE inter-PC d'un acteur : UUID SkyrimNet (hex, unique, independant du load order).
-; Repli sur le nom (comportement historique) si l'UUID est indisponible, pour ne rien casser.
-String Function GetStableActorKey(Actor akActor) Global
-    If !akActor
-        Return ""
-    EndIf
-    String uid = SkyrimNetApi.GetEntityUUID(akActor)
-    If uid != ""
-        Return uid
-    EndIf
-    Return akActor.GetDisplayName()
-EndFunction
-
 String Function DecorateNpcOpinions(Actor akNpc) Global
     If !akNpc
         Return ""
     EndIf
-    ; 1) Cle stable par UUID : deux "Garde de Blancherive" ou trois "Poulet" ne fusionnent plus leurs opinions,
-    ;    et la cle reste identique sur le PC du pote meme si son load order differe.
-    String actorKey = SkyrimNetApi.GetEntityUUID(akNpc)
-    String opText = ""
-    If actorKey != ""
-        opText = StorageUtil.GetStringValue(None, "SNTB_Op_" + actorKey, "")
-        If opText == ""
-            opText = JsonUtil.GetStringValue("SkyrimNetTogetherState", "op_" + actorKey, "")
+    ; ATTENTION - NE JAMAIS appeler SkyrimNetApi.* ici.
+    ; Ce decorateur est execute par SkyrimNet DEPUIS son moteur de rendu Inja, sur un thread de travail.
+    ; Rappeler une fonction native de SkyrimNetApi depuis ce callback provoque une RE-ENTRANCE
+    ; et un crash EXCEPTION_ACCESS_VIOLATION (lock inc sur un pointeur invalide) dans SkyrimNet.dll.
+    ; On lit donc uniquement StorageUtil / JsonUtil, et la cle est resolue cote daemon
+    ; (UpdateNpcOpinions ecrit a la fois la cle UUID et la cle nom).
+    String npcName = akNpc.GetDisplayName()
+    If npcName == ""
+        ActorBase ab = akNpc.GetLeveledActorBase()
+        If !ab
+            ab = akNpc.GetActorBase()
+        EndIf
+        If ab
+            npcName = ab.GetName()
         EndIf
     EndIf
-    ; 2) Repli retrocompatible sur le nom (donnees deja ecrites avec l'ancienne cle)
+    If npcName == ""
+        Return ""
+    EndIf
+    String opText = StorageUtil.GetStringValue(None, "SNTB_Op_" + npcName, "")
     If opText == ""
-        String npcName = akNpc.GetDisplayName()
-        If npcName == ""
-            ActorBase ab = akNpc.GetLeveledActorBase()
-            If !ab
-                ab = akNpc.GetActorBase()
-            EndIf
-            If ab
-                npcName = ab.GetName()
-            EndIf
-        EndIf
-        If npcName != ""
-            opText = StorageUtil.GetStringValue(None, "SNTB_Op_" + npcName, "")
-            If opText == ""
-                opText = JsonUtil.GetStringValue("SkyrimNetTogetherState", "op_" + npcName, "")
-            EndIf
-        EndIf
+        opText = JsonUtil.GetStringValue("SkyrimNetTogetherState", "op_" + npcName, "")
     EndIf
     Return opText
 EndFunction
