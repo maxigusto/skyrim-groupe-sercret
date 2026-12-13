@@ -396,16 +396,34 @@ Int Function RollD20Check(String playerName, String targetNpcName, String skillN
     EndIf
 EndFunction
 
-; Voix / Texte du Narrateur MJ synchronise sur tous les PC
-Int Function NarrateScene(String narrationText, Bool addToLore)
+; Voix / Texte du Narrateur MJ synchronise sur tous les PC + incidence directe sur les PNJ mentionnes
+Int Function NarrateScene(String narrationText, Bool addToLore, String primaryNpc = "", String secondaryNpc = "")
     If narrationText == ""
         Return 1
     EndIf
     Debug.Notification("[Narrateur] " + narrationText)
     If addToLore
         SkyrimNetApi.AddWorldKnowledge("[Scene MJ] " + narrationText, "", True, 0.85, "CoopMJScene")
-    Else
+    EndIf
+
+    Actor npc1 = None
+    If primaryNpc != ""
+        npc1 = SkyrimNetApi.FindActorByName(primaryNpc)
+    EndIf
+    Actor npc2 = None
+    If secondaryNpc != ""
+        npc2 = SkyrimNetApi.FindActorByName(secondaryNpc)
+    EndIf
+
+    Actor kPlayer = Game.GetPlayer()
+    If npc1
+        ; DirectNarration : le PNJ mentionne recoit le fait etabli ET peut reagir immediatement !
+        SkyrimNetApi.DirectNarration("[Narrateur] " + narrationText, npc1, kPlayer)
+    ElseIf !addToLore
         SkyrimNetApi.RegisterPersistentEvent("[Narrateur] " + narrationText, None, None)
+    EndIf
+    If npc2 && npc2 != npc1
+        SkyrimNetApi.RegisterPersistentEvent("[Narrateur] " + narrationText, npc2, kPlayer)
     EndIf
     Return 0
 EndFunction

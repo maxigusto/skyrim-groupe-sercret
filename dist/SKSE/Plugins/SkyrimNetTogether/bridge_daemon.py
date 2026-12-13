@@ -945,7 +945,7 @@ Tu dois repondre UNIQUEMENT en JSON valide (sans markdown autour) suivant exacte
 {
   "public_summary": "Resume immersif en francais SANS SPOILER de ce que tu viens de mettre en place en coulisses (2-4 phrases).",
   "gm_notes": "Details complets pour le MJ (secrets, qui trahit qui, etapes de quete, fiches modifiees).",
-  "narrator_line": "Phrase courte d'ambiance optionnelle lue par le Narrateur en jeu (ou chaine vide \"\").",
+  "narrator_line": "Narration d'ambiance (1 a 3 phrases immersives en francais) lue par la voix Narratrice en jeu (ou chaine vide \"\").",
   "world_lore": ["Fait majeur ou debut de quete a graver dans la connaissance du monde sur tous les PC"],
   "npc_thoughts": [{"npc": "NomExactDuPNJProche", "thought": "Intention ou pensee secrete immediate pour pousser le PNJ a agir ou aborder le groupe"}],
   "npc_bios": [{"npc_name": "NomPNJ", "filename": "nom_pnj_mj.prompt", "content": "Bloc de consignes/secrets RP en francais pour ce PNJ"}],
@@ -1065,15 +1065,24 @@ def run_mj_ai_order(state: CoopState, order_text: str, no_spoiler: bool = True, 
         except Exception as e:
             print(f"[MJ QUEST ERR] {e}")
 
-    # 5. Voix du Narrateur (optionnelle, sur tous les PC)
+    # 5. Voix du Narrateur (optionnelle, sur tous les PC, liee aux PNJ mentionnes)
     narr = str(plan.get("narrator_line", "")).strip()
     if narr:
-        state.add_dialogue("Narrateur MJ", "Groupe", narr, "MJ")
+        mentioned = find_mentioned_npcs_in_text(cfg, narr)
+        p1 = mentioned[0] if len(mentioned) > 0 else ""
+        p2 = mentioned[1] if len(mentioned) > 1 else ""
+        state.add_dialogue("Narrateur MJ", p1 or "Groupe", narr, "MJ")
         call_sntb_async(cfg, "UpdateSharedHistory", [state.format_history_block()])
-        call_sntb_async(cfg, "NarrateScene", [narr, False])
+        call_sntb_async(cfg, "NarrateScene", [narr, False, p1, p2])
         if speak_narrator and cfg.get("play_remote_audio", True):
-            play_pockettts_for_speaker_async(cfg, "Narrator", narr)
-        send_to_peer_async(cfg, "/mj-narrate", {"text": narr, "add_to_lore": False, "speak_tts": speak_narrator, "_forwarded": True})
+            play_narrator_tts_async(cfg, narr)
+        send_to_peer_async(cfg, "/mj-narrate", {
+            "text": narr,
+            "add_to_lore": False,
+            "speak_tts": speak_narrator,
+            "mentioned_npcs": mentioned,
+            "_forwarded": True,
+        })
         applied["narrator"] = True
 
     return {
@@ -1281,7 +1290,7 @@ def synthesize_custom_voice_profile(cfg, profile: dict, speaker_name: str, text:
             time.sleep(0.15)
             vuuid = read_live_papyrus_state(cfg).get("string", {}).get(f"vvoice_{speaker_name}", "")
         if not vuuid:
-            vuuid = resolve_actor_uuid_for_tts(cfg, f"Voix_{speaker_name}")
+            vuuid = resolve_actor_uuid_for_tts(cfg, f"sntb_voice_{speaker_name}") or resolve_actor_uuid_for_tts(cfg, f"Voix_{speaker_name}")
         if vuuid:
             for uv in ([vuuid, "0x" + vuuid] if not str(vuuid).lower().startswith("0x") else [vuuid]):
                 try:
@@ -1320,8 +1329,11 @@ def resolve_actor_uuid_for_tts(cfg, speaker_name: str):
             parsed = json.loads(r.read().decode("utf-8", errors="ignore"))
         items = parsed if isinstance(parsed, list) else (parsed.get("characters") or parsed.get("actors") or [])
         for c in items:
-            cname = str(c.get("name") or c.get("displayName") or "").strip().lower()
-            if cname == target:
+            cnames = {
+                str(c.get(k) or "").strip().lower()
+                for k in ("actorName", "name", "displayName")
+            }
+            if target in cnames:
                 u = c.get("actorUUID") or c.get("uuid") or c.get("actor_uuid")
                 if u is not None and str(u).strip():
                     return str(u).strip()
@@ -1362,83 +1374,180 @@ def resolve_actor_uuid_for_tts(cfg, speaker_name: str):
     return None
 
 
-def play_pockettts_for_speaker_async(cfg, speaker_name, text):
-    spoken = strip_rp_actions_for_tts(text)
-    if not spoken:
+def find_mentioned_npcs_in_text(cfg, text: str) -> list:
+    """Detecte les PNJ reels mentionnes dans une narration MJ (ex: 'Gerdur', 'Alvor')
+    pour leur attacher directement l'evenement en SQLite et declencher leur reaction."""
+    txt_low = f" {str(text or '').lower()} "
+    if not txt_low.strip():
+        return []
+    candidates = []
+    seen = set()
+
+    # 1) PNJ proches en direct (prioritaires)
+    try:
+        for c in fetch_skyrimnet_nearby_characters(cfg.get("skyrimnet_url", ""), timeout=1.2):
+            if c.get("isPlayer") or c.get("isVirtual"):
+                continue
+            nm = str(c.get("name") or "").strip()
+            if nm and not is_known_human_name(cfg, nm) and nm.lower() not in seen:
+                seen.add(nm.lower())
+                candidates.append(nm)
+    except Exception:
+        pass
+
+    # 2) PNJ deja connus dans la base SQLite locale
+    try:
+        db = find_latest_db(cfg)
+        if db:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            rows = con.execute("SELECT DISTINCT actor_name FROM uuid_mappings WHERE actor_name IS NOT NULL").fetchall()
+            con.close()
+            for (nm,) in rows:
+                nm = str(nm or "").strip()
+                if nm and nm.lower() not in seen and not is_known_human_name(cfg, nm) and nm.lower() not in ("unknown", "prisonnier", "prisoner"):
+                    seen.add(nm.lower())
+                    candidates.append(nm)
+    except Exception:
+        pass
+
+    # Trie par longueur decroissante pour matcher d'abord les noms complets
+    candidates.sort(key=len, reverse=True)
+    found = []
+    for nm in candidates:
+        if len(nm) < 3:
+            continue
+        if re.search(r"(?<!\w)" + re.escape(nm.lower()) + r"(?!\w)", txt_low):
+            found.append(nm)
+    return found[:4]
+
+
+def split_sentences_for_tts(text: str, max_chunk_chars: int = 220) -> list:
+    """Decoupe un texte multi-phrases en segments propres pour qu'aucune phrase ne soit coupee par PocketTTS."""
+    cleaned = strip_rp_actions_for_tts(text)
+    if not cleaned:
+        return []
+    parts = [p.strip() for p in re.split(r"(?<=[.!?…])\s+", cleaned) if p.strip()]
+    chunks = []
+    cur = ""
+    for p in parts:
+        if cur and len(cur) + 1 + len(p) > max_chunk_chars:
+            chunks.append(cur)
+            cur = p
+        else:
+            cur = f"{cur} {p}".strip() if cur else p
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def _synthesize_tts_to_queue(cfg, speaker_name: str, spoken_text: str, forced_profile: dict = None):
+    """Genere un segment WAV PocketTTS et l'ajoute dans la file FIFO AUDIO_QUEUE (bloquant dans son worker)."""
+    if not spoken_text:
         return
-    def _run():
-        try:
-            # 0) Verifie d'abord si ce speaker est un ami avec une voix custom configuree / synchronisee !
-            sp_key = str(speaker_name or "").strip().lower()
-            if sp_key:
-                fvoices = load_friend_voices()
-                prof = fvoices.get(sp_key)
-                if prof and synthesize_custom_voice_profile(cfg, prof, speaker_name, spoken):
-                    return
+    if forced_profile:
+        if synthesize_custom_voice_profile(cfg, forced_profile, speaker_name, spoken_text):
+            return
 
-            sn_url = cfg["skyrimnet_url"].rstrip("/")
-            char_uuid = resolve_actor_uuid_for_tts(cfg, speaker_name)
-            print(f"[POCKETTTS] '{speaker_name}' -> actorUUID={char_uuid or 'NON_TROUVE(Player)'}")
+    sp_key = str(speaker_name or "").strip().lower()
+    if sp_key:
+        prof = load_friend_voices().get(sp_key)
+        if prof and synthesize_custom_voice_profile(cfg, prof, speaker_name, spoken_text):
+            return
 
-            uuid_variants = [char_uuid] if char_uuid else [None]
-            if char_uuid and not str(char_uuid).lower().startswith("0x"):
-                uuid_variants.append("0x" + str(char_uuid))
+    sn_url = cfg["skyrimnet_url"].rstrip("/")
+    char_uuid = resolve_actor_uuid_for_tts(cfg, speaker_name)
+    print(f"[POCKETTTS] '{speaker_name}' -> actorUUID={char_uuid or 'NON_TROUVE(Player)'}")
 
-            audio_id = None
-            is_v142 = False
-            # 1) Essai endpoint SkyrimNet 1.4.2 (/config?api=test-tts) puis fallback 1.3.1 (/test?api=tts)
-            for uv in uuid_variants:
-                payload = {"text": spoken}
-                if uv:
-                    payload["actorUUID"] = uv
-                    payload["character_uuid"] = uv
-                data = json.dumps(payload).encode("utf-8")
-                for tts_ep, v142_flag in (("/config?api=test-tts", True), ("/test?api=tts", False)):
-                    try:
-                        req2 = urllib.request.Request(
-                            f"{sn_url}{tts_ep}",
-                            data=data,
-                            headers={"Content-Type": "application/json"},
-                            method="POST",
-                        )
-                        with urllib.request.urlopen(req2, timeout=10) as resp2:
-                            res = json.loads(resp2.read().decode("utf-8", errors="ignore"))
-                        if res.get("audio_id"):
-                            audio_id = res["audio_id"]
-                            is_v142 = v142_flag
-                            break
-                    except Exception:
-                        continue
-                if audio_id:
-                    break
+    uuid_variants = [char_uuid] if char_uuid else [None]
+    if char_uuid and not str(char_uuid).lower().startswith("0x"):
+        uuid_variants.append("0x" + str(char_uuid))
 
-            if not audio_id:
-                return
-
-            # 2) Recuperation du flux WAV (1.4.2: /audio?api=stream&id=... | 1.3.1: /test?api=audio&id=...)
-            stream_eps = ["/audio?api=stream&id=", "/test?api=audio&id="] if is_v142 else ["/test?api=audio&id=", "/audio?api=stream&id="]
-            for s_ep in stream_eps:
-                try:
-                    req3 = urllib.request.Request(f"{sn_url}{s_ep}{audio_id}")
-                    with urllib.request.urlopen(req3, timeout=10) as resp3:
-                        wav_bytes = resp3.read()
-                    if wav_bytes and wav_bytes[:4] == b"RIFF":
-                        play_wav_bytes_async(wav_bytes)
-                        return
-                except Exception:
-                    continue
-
-            # 3) Ultime secours 1.4.2 : lecture directe par le lecteur interne SkyrimNet (/audio?api=play)
-            if is_v142:
-                req_play = urllib.request.Request(
-                    f"{sn_url}/audio?api=play",
-                    data=json.dumps({"id": audio_id}).encode("utf-8"),
+    audio_id = None
+    is_v142 = False
+    for uv in uuid_variants:
+        payload = {"text": spoken_text}
+        if uv:
+            payload["actorUUID"] = uv
+            payload["character_uuid"] = uv
+        data = json.dumps(payload).encode("utf-8")
+        for tts_ep, v142_flag in (("/config?api=test-tts", True), ("/test?api=tts", False)):
+            try:
+                req2 = urllib.request.Request(
+                    f"{sn_url}{tts_ep}",
+                    data=data,
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                urllib.request.urlopen(req_play, timeout=5).close()
+                with urllib.request.urlopen(req2, timeout=12) as resp2:
+                    res = json.loads(resp2.read().decode("utf-8", errors="ignore"))
+                if res.get("audio_id"):
+                    audio_id = res["audio_id"]
+                    is_v142 = v142_flag
+                    break
+            except Exception:
+                continue
+        if audio_id:
+            break
+
+    if not audio_id:
+        return
+
+    stream_eps = ["/audio?api=stream&id=", "/test?api=audio&id="] if is_v142 else ["/test?api=audio&id=", "/audio?api=stream&id="]
+    for s_ep in stream_eps:
+        try:
+            req3 = urllib.request.Request(f"{sn_url}{s_ep}{audio_id}")
+            with urllib.request.urlopen(req3, timeout=10) as resp3:
+                wav_bytes = resp3.read()
+            if wav_bytes and wav_bytes[:4] == b"RIFF":
+                play_wav_bytes_async(wav_bytes)
+                return
+        except Exception:
+            continue
+
+    if is_v142:
+        req_play = urllib.request.Request(
+            f"{sn_url}/audio?api=play",
+            data=json.dumps({"id": audio_id}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        urllib.request.urlopen(req_play, timeout=5).close()
+
+
+def play_narrator_tts_async(cfg, text: str):
+    """Lit TOUTES les phrases d'une narration MJ avec la voix Narratrice feminine de SkyrimNet
+    (femaleeventoned par defaut, jamais la voix du joueur malebrute !)."""
+    chunks = split_sentences_for_tts(text, max_chunk_chars=220)
+    if not chunks:
+        return
+    narr_vid = str(cfg.get("narrator_voice_id", "femaleeventoned") or "femaleeventoned").strip()
+    narr_prof = {"kind": "preset", "voice_id": narr_vid}
+
+    def _run():
+        try:
+            for ch in chunks:
+                _synthesize_tts_to_queue(cfg, "Narrator", ch, forced_profile=narr_prof)
+        except Exception as e:
+            print(f"[POCKETTTS NARRATEUR] Erreur: {e}")
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def play_pockettts_for_speaker_async(cfg, speaker_name, text):
+    if str(speaker_name or "").strip().lower() in ("narrator", "narrateur", "narrateur mj"):
+        play_narrator_tts_async(cfg, text)
+        return
+    chunks = split_sentences_for_tts(text, max_chunk_chars=240)
+    if not chunks:
+        return
+
+    def _run():
+        try:
+            for ch in chunks:
+                _synthesize_tts_to_queue(cfg, speaker_name, ch)
         except Exception as e:
             print(f"[POCKETTTS] Erreur relais vocal PocketTTS ({speaker_name}): {e}")
+
     threading.Thread(target=_run, daemon=True).start()
 
 
@@ -1855,20 +1964,26 @@ def make_handler(state: CoopState):
                 text = str(data.get("text", "")).strip()
                 add_to_lore = bool(data.get("add_to_lore", True))
                 speak_tts = bool(data.get("speak_tts", True))
+                mentioned = data.get("mentioned_npcs")
+                if not isinstance(mentioned, list):
+                    mentioned = find_mentioned_npcs_in_text(state.cfg, text) if text else []
+                p1 = str(mentioned[0]) if len(mentioned) > 0 else ""
+                p2 = str(mentioned[1]) if len(mentioned) > 1 else ""
                 if text:
-                    state.add_dialogue("Narrateur MJ", "Groupe", text, "MJ")
+                    state.add_dialogue("Narrateur MJ", p1 or "Groupe", text, "MJ")
                     call_sntb_async(state.cfg, "UpdateSharedHistory", [state.format_history_block()])
-                    call_sntb_async(state.cfg, "NarrateScene", [text, add_to_lore])
+                    call_sntb_async(state.cfg, "NarrateScene", [text, add_to_lore, p1, p2])
                     if speak_tts and state.cfg.get("play_remote_audio", True):
-                        play_pockettts_for_speaker_async(state.cfg, "Narrator", text)
+                        play_narrator_tts_async(state.cfg, text)
                     if not data.get("_forwarded"):
                         send_to_peer_async(state.cfg, "/mj-narrate", {
                             "text": text,
                             "add_to_lore": add_to_lore,
                             "speak_tts": speak_tts,
+                            "mentioned_npcs": mentioned,
                             "_forwarded": True,
                         })
-                self._send_json(200, {"ok": True})
+                self._send_json(200, {"ok": True, "mentioned_npcs": mentioned})
                 return
 
             if self.path == "/mj-ai":
