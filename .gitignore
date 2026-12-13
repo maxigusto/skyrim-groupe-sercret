@@ -2,6 +2,8 @@ __pycache__/
 *.pyc
 coop_state.json
 _remote_tts*.wav
+_dice_sfx*.wav
+my_voice_*.wav
 friend_voices/
 friend_voices.json
 server/rooms_data/

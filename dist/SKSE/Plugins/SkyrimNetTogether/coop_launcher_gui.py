@@ -8,7 +8,9 @@ Interface graphique autonome (tkinter + stdlib, zero dependance externe) :
   - Demarrage / Arret integre de bridge_daemon.py + statut temps reel (Passerelle / SkyrimNet / Salon / Joueurs)
   - Fil de discussion JDR colorise + Des d20 + Opinions + Lore/Narrateur + Maitre du Jeu IA
 """
+import array
 import ctypes
+from ctypes import wintypes
 import json
 import os
 import re
@@ -18,9 +20,15 @@ import sys
 import threading
 import time
 import urllib.request
+import wave
 import webbrowser
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
+
+try:
+    import winsound
+except ImportError:
+    winsound = None
 
 # Nettete Haute-DPI sous Windows 10/11 (evite le flou a 125% / 150%)
 if sys.platform == "win32":
@@ -162,6 +170,215 @@ def save_config(cfg):
         json.dump(cfg, f, indent=2, ensure_ascii=False)
 
 
+# ---------------- ENREGISTREUR VOCAL NATIF WIN32 (0 PIP) ----------------
+class _WAVEINCAPSW(ctypes.Structure):
+    _fields_ = [
+        ("wMid", wintypes.WORD),
+        ("wPid", wintypes.WORD),
+        ("vDriverVersion", wintypes.UINT),
+        ("szPname", wintypes.WCHAR * 32),
+        ("dwFormats", wintypes.DWORD),
+        ("wChannels", wintypes.WORD),
+        ("wReserved1", wintypes.WORD),
+    ]
+
+
+class _WAVEFORMATEX(ctypes.Structure):
+    _fields_ = [
+        ("wFormatTag", wintypes.WORD),
+        ("nChannels", wintypes.WORD),
+        ("nSamplesPerSec", wintypes.DWORD),
+        ("nAvgBytesPerSec", wintypes.DWORD),
+        ("nBlockAlign", wintypes.WORD),
+        ("wBitsPerSample", wintypes.WORD),
+        ("cbSize", wintypes.WORD),
+    ]
+
+
+class _WAVEHDR(ctypes.Structure):
+    _fields_ = [
+        ("lpData", ctypes.c_char_p),
+        ("dwBufferLength", wintypes.DWORD),
+        ("dwBytesRecorded", wintypes.DWORD),
+        ("dwUser", ctypes.c_size_t),
+        ("dwFlags", wintypes.DWORD),
+        ("dwLoops", wintypes.DWORD),
+        ("lpNext", ctypes.c_void_p),
+        ("reserved", ctypes.c_size_t),
+    ]
+
+
+def list_winmm_microphones():
+    """Renvoie [(device_id, label_affichable), ...] via winmm.dll (100% stdlib, compatible 64-bit)."""
+    devices = [(-1, "🎤 Microphone par défaut de Windows")]
+    if sys.platform != "win32":
+        return devices
+    try:
+        winmm = ctypes.windll.winmm
+        n = int(winmm.waveInGetNumDevs())
+        for i in range(n):
+            caps = _WAVEINCAPSW()
+            if winmm.waveInGetDevCapsW(i, ctypes.byref(caps), ctypes.sizeof(caps)) == 0:
+                nm = (caps.szPname or f"Microphone {i}").strip()
+                devices.append((i, f"[{i}] {nm}"))
+    except Exception:
+        pass
+    return devices
+
+
+class WinmmVoiceRecorder:
+    """Capture un extrait vocal PCM 24 kHz 16-bit Mono propre pour le clonage zero-shot PocketTTS."""
+    SAMPLE_RATE = 24000
+    CHANNELS = 1
+    BITS = 16
+
+    def __init__(self):
+        self.hwi = None
+        self.buf = None
+        self.hdr = None
+        self.active = False
+        self.start_ts = 0.0
+        self.max_sec = 10.0
+
+    def start(self, device_id: int = -1, max_sec: float = 10.0):
+        if sys.platform != "win32":
+            raise RuntimeError("Enregistrement direct supporté uniquement sous Windows.")
+        if self.active:
+            return
+        winmm = ctypes.windll.winmm
+        block_align = self.CHANNELS * (self.BITS // 8)
+        wfx = _WAVEFORMATEX(
+            1,
+            self.CHANNELS,
+            self.SAMPLE_RATE,
+            self.SAMPLE_RATE * block_align,
+            block_align,
+            self.BITS,
+            0,
+        )
+        # WAVE_MAPPER = 0xFFFFFFFF (-1 en uint32)
+        dev_u32 = 0xFFFFFFFF if int(device_id) < 0 else int(device_id)
+        hwi = ctypes.c_void_p()
+        rc = winmm.waveInOpen(ctypes.byref(hwi), wintypes.UINT(dev_u32), ctypes.byref(wfx), 0, 0, 0)
+        if rc != 0:
+            raise RuntimeError(f"Impossible d'ouvrir ce microphone (code winmm={rc}). Vérifie qu'il est branché.")
+
+        buf_len = int(self.SAMPLE_RATE * block_align * (max_sec + 0.5))
+        buf = ctypes.create_string_buffer(buf_len)
+        hdr = _WAVEHDR()
+        hdr.lpData = ctypes.cast(buf, ctypes.c_char_p)
+        hdr.dwBufferLength = buf_len
+
+        if winmm.waveInPrepareHeader(hwi, ctypes.byref(hdr), ctypes.sizeof(hdr)) != 0:
+            winmm.waveInClose(hwi)
+            raise RuntimeError("Erreur waveInPrepareHeader")
+        if winmm.waveInAddBuffer(hwi, ctypes.byref(hdr), ctypes.sizeof(hdr)) != 0:
+            winmm.waveInUnprepareHeader(hwi, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            winmm.waveInClose(hwi)
+            raise RuntimeError("Erreur waveInAddBuffer")
+        if winmm.waveInStart(hwi) != 0:
+            winmm.waveInUnprepareHeader(hwi, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            winmm.waveInClose(hwi)
+            raise RuntimeError("Erreur waveInStart")
+
+        self.hwi = hwi
+        self.buf = buf
+        self.hdr = hdr
+        self.max_sec = max_sec
+        self.start_ts = time.time()
+        self.active = True
+
+    def poll_status(self):
+        """Renvoie (elapsed_sec, peak_level_0_to_1, auto_finished)."""
+        if not self.active or not self.hdr or not self.buf:
+            return 0.0, 0.0, True
+        elapsed = time.time() - self.start_ts
+        recorded = int(self.hdr.dwBytesRecorded)
+        # Analyse les derniers 100 ms pour le VU-metre en direct
+        window_bytes = min(recorded, self.SAMPLE_RATE * 2 // 10)
+        window_bytes -= (window_bytes % 2)
+        level = 0.0
+        if window_bytes >= 64:
+            start_off = recorded - window_bytes
+            chunk = self.buf.raw[start_off:recorded]
+            samples = array.array("h")
+            samples.frombytes(chunk)
+            peak = max((abs(s) for s in samples), default=0)
+            level = min(1.0, (peak / 18000.0) ** 0.65)
+        done = (elapsed >= self.max_sec) or bool(self.hdr.dwFlags & 0x00000001)  # WHDR_DONE
+        return elapsed, level, done
+
+    def stop_and_save(self, dest_wav_path: str) -> tuple[float, float]:
+        """Arrete la capture, nettoie les silences debut/fin, normalise le volume et sauve en .wav.
+        Renvoie (duree_sec, pic_avant_normalisation_0_1)."""
+        if not self.active:
+            return 0.0, 0.0
+        winmm = ctypes.windll.winmm
+        try:
+            winmm.waveInStop(self.hwi)
+            winmm.waveInReset(self.hwi)
+            recorded = int(self.hdr.dwBytesRecorded)
+            recorded -= (recorded % 2)
+            raw_pcm = self.buf.raw[:recorded] if recorded > 0 else b""
+            winmm.waveInUnprepareHeader(self.hwi, ctypes.byref(self.hdr), ctypes.sizeof(self.hdr))
+            winmm.waveInClose(self.hwi)
+        finally:
+            self.active = False
+            self.hwi = None
+            self.buf = None
+            self.hdr = None
+
+        if len(raw_pcm) < self.SAMPLE_RATE * 2:  # < 1.0 seconde
+            raise RuntimeError("Enregistrement trop court (< 1 s). Parle au moins 4 à 10 secondes.")
+
+        samples = array.array("h")
+        samples.frombytes(raw_pcm)
+        max_peak = max((abs(s) for s in samples), default=0)
+        raw_peak_ratio = max_peak / 32767.0
+        if max_peak < 250:
+            raise RuntimeError(
+                "Aucun son capté par ce micro (signal quasi nul).\n"
+                "Sélectionne ton vrai casque/micro dans la liste déroulante « Périphérique Micro » !"
+            )
+
+        # Coupe le silence mort au debut et a la fin (garde une marge naturelle de 180 ms)
+        thresh = max(220, int(max_peak * 0.045))
+        first_idx = 0
+        last_idx = len(samples) - 1
+        for idx, val in enumerate(samples):
+            if abs(val) >= thresh:
+                first_idx = idx
+                break
+        for idx in range(len(samples) - 1, -1, -1):
+            if abs(samples[idx]) >= thresh:
+                last_idx = idx
+                break
+        pad = int(self.SAMPLE_RATE * 0.18)
+        first_idx = max(0, first_idx - pad)
+        last_idx = min(len(samples), last_idx + pad)
+        trimmed = samples[first_idx:last_idx]
+        if len(trimmed) < int(self.SAMPLE_RATE * 1.5):
+            trimmed = samples  # si trop court apres coupe, garde tout
+
+        # Normalisation douce vers ~88% (-1.1 dBFS) pour une voix claire dans PocketTTS
+        t_peak = max((abs(s) for s in trimmed), default=1)
+        gain = min(6.0, 28800.0 / float(t_peak))
+        if abs(gain - 1.0) > 0.08:
+            for i in range(len(trimmed)):
+                v = int(trimmed[i] * gain)
+                trimmed[i] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
+
+        os.makedirs(os.path.dirname(os.path.abspath(dest_wav_path)), exist_ok=True)
+        with wave.open(dest_wav_path, "wb") as wf:
+            wf.setnchannels(self.CHANNELS)
+            wf.setsampwidth(self.BITS // 8)
+            wf.setframerate(self.SAMPLE_RATE)
+            wf.writeframes(trimmed.tobytes())
+
+        dur_sec = len(trimmed) / float(self.SAMPLE_RATE)
+        return dur_sec, raw_peak_ratio
+
+
 class ScrollableFrame(tk.Frame):
     """Conteneur vertical defilable a la molette pour eviter tout ecrasement sur petit ecran."""
     def __init__(self, parent, bg=BG):
@@ -217,6 +434,8 @@ class CoopLauncherApp:
         self.daemon_proc = None
         self.running = True
         self.last_detected_remote = ""
+        self.voice_recorder = WinmmVoiceRecorder()
+        self.mic_devices = []
 
         self._setup_styles()
         self._build_ui()
@@ -897,10 +1116,50 @@ class CoopLauncherApp:
         ).pack(side="left")
 
         self.panel_v_wav = tk.Frame(self.voice_detail_holder, bg=CARD_SUB)
-        tk.Label(self.panel_v_wav, text="Extrait .wav :", bg=CARD_SUB, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(0, 8))
-        self.ent_vwav = self._make_entry(self.panel_v_wav, width=28)
+
+        # Ligne A : Selection du peripherique Micro + Bouton Enregistrer en direct + Reecouter
+        mic_row = tk.Frame(self.panel_v_wav, bg=CARD_SUB)
+        mic_row.pack(fill="x", pady=(2, 6))
+        tk.Label(mic_row, text="🎤 Micro :", bg=CARD_SUB, fg=SECTION_FG, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
+        self.var_mic_device = tk.StringVar(value="")
+        self.cmb_mic = ttk.Combobox(mic_row, textvariable=self.var_mic_device, width=33, state="readonly")
+        self.cmb_mic.pack(side="left", padx=(0, 4))
+        self.cmb_mic.bind("<<ComboboxSelected>>", lambda _e: self._on_mic_selected())
+        self._make_btn(mic_row, "🔄", self._refresh_mic_list, bg=BTN_DARK, pady=4, padx=7, font_size=9).pack(side="left", padx=(0, 10))
+
+        self.btn_rec_voice = self._make_btn(
+            mic_row, "⏺  Enregistrer (10 s)", self.toggle_voice_recording, bg=RED, pady=5, padx=12, font_size=9
+        )
+        self.btn_rec_voice.pack(side="left", padx=(0, 6))
+        self._make_btn(
+            mic_row, "▶ Réécouter", self.play_local_voice_wav, bg=BTN_DARK, pady=5, padx=10, font_size=9
+        ).pack(side="left")
+
+        # Ligne B : VU-metre en direct + phrase modele a lire
+        vu_row = tk.Frame(self.panel_v_wav, bg=CARD_SUB)
+        vu_row.pack(fill="x", pady=(0, 6))
+        self.vu_canvas = tk.Canvas(vu_row, width=130, height=12, bg=INPUT_BG, highlightthickness=1, highlightbackground=BORDER)
+        self.vu_canvas.pack(side="left", padx=(0, 10))
+        self.vu_rect = self.vu_canvas.create_rectangle(0, 0, 0, 12, fill=GREEN, width=0)
+        self.lbl_rec_status = tk.Label(
+            vu_row,
+            text="Phrase à lire : « Salut à tous ! On part à l'aventure sur les routes de Bordeciel, préparez vos épées ! »",
+            bg=CARD_SUB,
+            fg=MUTED,
+            font=("Segoe UI", 8),
+            anchor="w",
+        )
+        self.lbl_rec_status.pack(side="left", fill="x", expand=True)
+
+        # Ligne C : Chemin du fichier .wav (rempli auto apres enregistrement ou via Importer)
+        file_row = tk.Frame(self.panel_v_wav, bg=CARD_SUB)
+        file_row.pack(fill="x")
+        tk.Label(file_row, text="Fichier .wav :", bg=CARD_SUB, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(0, 8))
+        self.ent_vwav = self._make_entry(file_row, width=28)
         self.ent_vwav.pack(side="left", fill="x", expand=True, padx=(0, 8))
-        self._make_btn(self.panel_v_wav, "📂 Choisir un .wav...", self.browse_voice_wav, bg=BTN_DARK, pady=5, padx=10, font_size=9).pack(side="left")
+        self._make_btn(file_row, "📂 Importer un .wav...", self.browse_voice_wav, bg=BTN_DARK, pady=5, padx=10, font_size=9).pack(side="left")
+
+        self._refresh_mic_list()
 
         self._refresh_transport_visibility()
         self._refresh_voice_visibility()
@@ -970,11 +1229,20 @@ class CoopLauncherApp:
         dhdr = tk.Frame(dice_card, bg=CARD)
         dhdr.pack(fill="x", pady=(0, 6))
         tk.Label(dhdr, text="🎲  Jet de Dés JDR (d20)", bg=CARD, fg=SECTION_FG, font=("Segoe UI", 10, "bold")).pack(side="left")
+
+        d_opts = tk.Frame(dhdr, bg=CARD)
+        d_opts.pack(side="right")
+        self.var_dice_anim = tk.BooleanVar(value=bool(self.cfg.get("show_dice_overlay", True)))
+        tk.Checkbutton(
+            d_opts, text="🎬 Dé 3D en jeu", variable=self.var_dice_anim,
+            command=self._save_dice_prefs_quick,
+            bg=CARD, fg=TITLE_FG, selectcolor=INPUT_BG, activebackground=CARD, font=("Segoe UI", 8, "bold")
+        ).pack(side="left", padx=(0, 6))
         self.var_dice_react = tk.BooleanVar(value=True)
         tk.Checkbutton(
-            dhdr, text="Faire réagir le PNJ", variable=self.var_dice_react,
+            d_opts, text="Réaction PNJ", variable=self.var_dice_react,
             bg=CARD, fg=MUTED, selectcolor=INPUT_BG, activebackground=CARD, font=("Segoe UI", 8)
-        ).pack(side="right")
+        ).pack(side="left")
 
         dr1 = tk.Frame(dice_card, bg=CARD)
         dr1.pack(fill="x", pady=(0, 6))
@@ -990,10 +1258,19 @@ class CoopLauncherApp:
         self.ent_dice_npc.insert(0, "Gerdur")
         self.ent_dice_npc.pack(fill="x")
 
-        f_dbon = self._labeled_field(dr1, "BONUS", padx=(0, 0))
+        f_dbon = self._labeled_field(dr1, "BONUS", padx=(0, 6))
         self.ent_dice_bonus = self._make_entry(f_dbon, width=4)
         self.ent_dice_bonus.insert(0, "0")
         self.ent_dice_bonus.pack(anchor="w")
+
+        f_dhk = self._labeled_field(dr1, "TOUCHE EN JEU", padx=(0, 0))
+        self.var_dice_hotkey = tk.StringVar(value=str(self.cfg.get("dice_hotkey", "F9")))
+        hk_cmb = ttk.Combobox(
+            f_dhk, textvariable=self.var_dice_hotkey, width=7, state="readonly",
+            values=["F9", "F8", "F10", "F7", "Aucune"]
+        )
+        hk_cmb.pack(anchor="w")
+        hk_cmb.bind("<<ComboboxSelected>>", lambda _e: self._save_dice_prefs_quick())
 
         dr2 = tk.Frame(dice_card, bg=CARD)
         dr2.pack(fill="x")
@@ -1366,6 +1643,10 @@ class CoopLauncherApp:
         if hasattr(self, "ent_op_player"):
             self.ent_op_player.delete(0, "end")
             self.ent_op_player.insert(0, str(self.cfg.get("player_name", "")))
+        if hasattr(self, "var_dice_anim"):
+            self.var_dice_anim.set(bool(self.cfg.get("show_dice_overlay", True)))
+        if hasattr(self, "var_dice_hotkey"):
+            self.var_dice_hotkey.set(str(self.cfg.get("dice_hotkey", "F9") or "F9"))
         my_v = self.cfg.get("my_voice") or {}
         if hasattr(self, "var_vkind"):
             k = my_v.get("kind", "none")
@@ -1376,6 +1657,158 @@ class CoopLauncherApp:
             if my_v.get("wav_path"):
                 self.ent_vwav.insert(0, my_v["wav_path"])
             self._refresh_voice_visibility()
+
+    def _refresh_mic_list(self):
+        self.mic_devices = list_winmm_microphones()
+        labels = [lbl for _id, lbl in self.mic_devices]
+        if hasattr(self, "cmb_mic"):
+            self.cmb_mic.configure(values=labels)
+            saved_name = str(self.cfg.get("mic_device_name", "")).strip()
+            saved_id = int(self.cfg.get("mic_device_id", -1) if self.cfg.get("mic_device_id") is not None else -1)
+            chosen_lbl = labels[0] if labels else ""
+            # 1) Correspondance par nom de micro (stable meme si Windows reordonne les USB)
+            if saved_name:
+                for _id, lbl in self.mic_devices:
+                    if saved_name.lower() in lbl.lower():
+                        chosen_lbl = lbl
+                        break
+            else:
+                for _id, lbl in self.mic_devices:
+                    if _id == saved_id:
+                        chosen_lbl = lbl
+                        break
+            self.var_mic_device.set(chosen_lbl)
+
+    def _selected_mic_id_and_name(self) -> tuple[int, str]:
+        cur = self.var_mic_device.get() if hasattr(self, "var_mic_device") else ""
+        for dev_id, lbl in self.mic_devices:
+            if lbl == cur:
+                clean_nm = re.sub(r"^\[\d+\]\s*", "", lbl).strip()
+                return dev_id, clean_nm
+        return -1, ""
+
+    def _on_mic_selected(self):
+        dev_id, clean_nm = self._selected_mic_id_and_name()
+        self.cfg["mic_device_id"] = dev_id
+        self.cfg["mic_device_name"] = clean_nm if dev_id >= 0 else ""
+        save_config(self.cfg)
+        self._log(f"[MICRO] Périphérique sélectionné : {self.var_mic_device.get()}")
+
+    def toggle_voice_recording(self):
+        if self.voice_recorder.active:
+            self._finish_voice_recording()
+            return
+        dev_id, clean_nm = self._selected_mic_id_and_name()
+        self.cfg["mic_device_id"] = dev_id
+        self.cfg["mic_device_name"] = clean_nm if dev_id >= 0 else ""
+        try:
+            self.voice_recorder.start(device_id=dev_id, max_sec=10.0)
+        except Exception as e:
+            messagebox.showerror("Erreur Microphone", str(e))
+            return
+        self.btn_rec_voice.configure(text="⏹  Terminer", bg=AMBER, activebackground=BRONZE_HOVER)
+        self.btn_rec_voice._base_bg = AMBER
+        self.lbl_rec_status.configure(
+            text="⏺ Parle maintenant : « Salut à tous ! On part à l'aventure sur les routes de Bordeciel ! » (10.0 s)",
+            fg=GREEN,
+        )
+        self._max_seen_vu = 0.0
+        self._poll_voice_recording()
+
+    def _poll_voice_recording(self):
+        if not self.voice_recorder.active or not self.running:
+            return
+        elapsed, level, done = self.voice_recorder.poll_status()
+        self._max_seen_vu = max(getattr(self, "_max_seen_vu", 0.0), level)
+        w = int(130 * min(1.0, level))
+        bar_col = GREEN if level < 0.85 else AMBER
+        self.vu_canvas.coords(self.vu_rect, 0, 0, w, 12)
+        self.vu_canvas.itemconfigure(self.vu_rect, fill=bar_col)
+        rem = max(0.0, 10.0 - elapsed)
+        if elapsed > 2.2 and self._max_seen_vu < 0.04:
+            self.lbl_rec_status.configure(
+                text=f"⚠ Aucun son capté ({rem:.1f} s) — vérifie le micro choisi dans la liste !",
+                fg=AMBER,
+            )
+        else:
+            self.lbl_rec_status.configure(
+                text=f"⏺ Enregistrement en cours... {rem:.1f} s restantes (clique « Terminer » quand tu as fini)",
+                fg=GREEN,
+            )
+        if done:
+            self._finish_voice_recording()
+        else:
+            self.root.after(80, self._poll_voice_recording)
+
+    def _finish_voice_recording(self):
+        self.btn_rec_voice.configure(text="⏺  Enregistrer (10 s)", bg=RED, activebackground=RED_HOVER)
+        self.btn_rec_voice._base_bg = RED
+        self.vu_canvas.coords(self.vu_rect, 0, 0, 0, 12)
+        pname = re.sub(r"[^a-zA-Z0-9_-]", "_", (self.ent_name.get().strip() or "joueur").lower()).strip("_") or "joueur"
+        dest_wav = os.path.abspath(os.path.join(BASE_DIR, f"my_voice_{pname}.wav"))
+        try:
+            dur, _pk = self.voice_recorder.stop_and_save(dest_wav)
+        except Exception as e:
+            self.lbl_rec_status.configure(text=f"❌ {str(e).splitlines()[0]}", fg=RED)
+            messagebox.showwarning("Enregistrement non retenu", str(e))
+            return
+
+        self.var_vkind.set("wav")
+        self.ent_vwav.delete(0, "end")
+        self.ent_vwav.insert(0, dest_wav)
+        self.cfg["my_voice"] = {"kind": "wav", "wav_path": dest_wav}
+        save_config(self.cfg)
+        self.lbl_rec_status.configure(
+            text=f"✅ Voix enregistrée ({dur:.1f} s, normalisée 24 kHz) → prête ! Clique « ▶ Réécouter ».",
+            fg=GREEN,
+        )
+        self._log(f"[VOIX CUSTOM] Nouvel extrait enregistré au micro ({dur:.1f} s) : {os.path.basename(dest_wav)}")
+        # Si la passerelle est active, envoie automatiquement la nouvelle voix au Salon V2 / amis !
+        port = self.cfg.get("listen_port", 8765)
+        threading.Thread(
+            target=lambda: self._silent_autobroadcast_voice(port),
+            daemon=True,
+        ).start()
+
+    def _silent_autobroadcast_voice(self, port: int):
+        try:
+            http_post_json(f"http://127.0.0.1:{port}/broadcast-my-voice", {}, timeout=4.0)
+            self.root.after(0, self._log, "[VOIX CUSTOM] Nouvelle voix partagée automatiquement avec le salon !")
+        except Exception:
+            pass
+
+    def play_local_voice_wav(self):
+        fp = self.ent_vwav.get().strip()
+        if not fp or not os.path.isfile(fp):
+            messagebox.showwarning("Aucun extrait .wav", "Enregistre d'abord ta voix (ou importe un fichier .wav).")
+            return
+        if winsound:
+            winsound.PlaySound(fp, winsound.SND_FILENAME | winsound.SND_ASYNC)
+            self._log(f"[AUDIO] Lecture locale de {os.path.basename(fp)}")
+
+    def _save_dice_prefs_quick(self):
+        if hasattr(self, "var_dice_anim"):
+            self.cfg["show_dice_overlay"] = bool(self.var_dice_anim.get())
+        if hasattr(self, "var_dice_hotkey"):
+            self.cfg["dice_hotkey"] = self.var_dice_hotkey.get()
+        if hasattr(self, "var_skill"):
+            self.cfg["dice_hotkey_skill"] = self.var_skill.get()
+        try:
+            self.cfg["dice_hotkey_bonus"] = int(self.ent_dice_bonus.get().strip().replace("+", "") or "0")
+        except Exception:
+            pass
+        save_config(self.cfg)
+        port = self.cfg.get("listen_port", 8765)
+        threading.Thread(
+            target=lambda: self._notify_daemon_reload_prefs(port),
+            daemon=True,
+        ).start()
+
+    def _notify_daemon_reload_prefs(self, port: int):
+        try:
+            http_post_json(f"http://127.0.0.1:{port}/reload-config", {}, timeout=2.0)
+        except Exception:
+            pass
 
     def browse_voice_wav(self):
         fp = filedialog.askopenfilename(
@@ -1475,6 +1908,15 @@ class CoopLauncherApp:
             self.cfg["auth_token"] = self.ent_token.get().strip()
         if hasattr(self, "var_vkind"):
             self.cfg["my_voice"] = self._current_ui_voice_profile()
+        if hasattr(self, "var_dice_anim"):
+            self.cfg["show_dice_overlay"] = bool(self.var_dice_anim.get())
+        if hasattr(self, "var_dice_hotkey"):
+            self.cfg["dice_hotkey"] = self.var_dice_hotkey.get()
+        if hasattr(self, "var_skill"):
+            self.cfg["dice_hotkey_skill"] = self.var_skill.get()
+        dev_id, clean_nm = self._selected_mic_id_and_name()
+        self.cfg["mic_device_id"] = dev_id
+        self.cfg["mic_device_name"] = clean_nm if dev_id >= 0 else ""
         global AUTH_TOKEN
         AUTH_TOKEN = str(self.cfg.get("auth_token", "") or "").strip()
 
@@ -1874,6 +2316,15 @@ class CoopLauncherApp:
 
     def _on_close(self):
         self.running = False
+        if getattr(self, "voice_recorder", None) and self.voice_recorder.active:
+            try:
+                self.voice_recorder.stop_and_save(os.path.join(BASE_DIR, "_discard.wav"))
+            except Exception:
+                pass
+            try:
+                os.remove(os.path.join(BASE_DIR, "_discard.wav"))
+            except Exception:
+                pass
         self.stop_daemon()
         self.root.destroy()
 

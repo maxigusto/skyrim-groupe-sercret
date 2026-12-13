@@ -9,23 +9,28 @@ Supporte :
   - Option B ("option_b") : cerveau IA unique sur le PC Hote, le pote parle via le relais.
   - Onglet MJ integre : injection de pensees secretes (GenerateNPCThought) et camera libre.
 """
+import array
 import base64
+import ctypes
 import glob
 import hashlib
 import hmac
 import http.server
 import json
+import math
 import os
 import queue
 import random
 import re
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
 import urllib.parse
 import urllib.request
 import uuid
+import wave
 from datetime import datetime
 
 try:
@@ -1814,6 +1819,22 @@ def make_handler(state: CoopState):
                 call_sntb_async(state.cfg, "UpdateSharedHistory", [state.format_history_block()])
                 call_sntb_async(state.cfg, "RollD20Check", [player, target_npc, skill, total, verdict, narration, trigger_npc])
 
+                # Animation d20 3D par-dessus Skyrim (click-through, visible simultanement chez tous les joueurs !)
+                if bool(state.cfg.get("show_dice_overlay", True)):
+                    spawn_dice_overlay_async(
+                        state.cfg,
+                        {
+                            "player": player,
+                            "target_npc": target_npc,
+                            "skill": skill,
+                            "raw_roll": raw_roll,
+                            "bonus": bonus,
+                            "total": total,
+                            "verdict": verdict,
+                            "intent": intent,
+                        },
+                    )
+
                 if not is_forwarded:
                     fwd = {
                         "player": player,
@@ -1933,9 +1954,417 @@ def make_handler(state: CoopState):
                 self._send_json(200, {"ok": True})
                 return
 
+            if self.path == "/reload-config":
+                try:
+                    fresh = load_config()
+                    state.cfg.update(fresh)
+                except Exception as e:
+                    self._send_json(500, {"ok": False, "error": str(e)})
+                    return
+                self._send_json(200, {"ok": True})
+                return
+
             self._send_json(404, {"error": "not_found"})
 
     return BridgeHandler
+
+
+# ---------------- OVERLAY 3D D20 ANIME EN JEU (CLICK-THROUGH WIN32 + SFX) ----------------
+def _generate_dice_sfx_wav(dest_path: str, raw_roll: int, verdict: str):
+    """Synthetise en pur Python (0 pip) un bruitage realiste de de qui rebondit sur du bois + accord final."""
+    rate = 22050
+    dur = 2.4
+    n_samples = int(rate * dur)
+    buf = [0.0] * n_samples
+
+    # 7 rebonds de de sur bois qui se rapprochent (0.03s -> 1.26s)
+    rng = random.Random(raw_roll * 97 + 13)
+    tap_times = [0.03, 0.21, 0.38, 0.56, 0.74, 0.93, 1.11, 1.26]
+    for idx, t0 in enumerate(tap_times):
+        s0 = int(t0 * rate)
+        amp = 0.52 * (0.88 ** idx)
+        body_freq = 310.0 + (idx * 26.0) + rng.uniform(-18, 18)
+        tap_len = int(0.055 * rate)
+        for k in range(min(tap_len, n_samples - s0)):
+            dt = k / float(rate)
+            env = math.exp(-dt * 75.0)
+            click = rng.uniform(-1.0, 1.0) * math.exp(-dt * 190.0) * 0.75
+            wood = math.sin(2.0 * math.pi * body_freq * dt) * env * 0.65
+            buf[s0 + k] += amp * (click + wood)
+
+    # Accord / fanfare au verrouillage du resultat (t = 1.35s)
+    chime_start = int(1.35 * rate)
+    if raw_roll == 20:
+        freqs = [523.25, 659.25, 783.99, 1046.50]  # Do majeur heroique
+        decay = 3.2
+        c_amp = 0.22
+    elif raw_roll == 1:
+        freqs = [130.81, 185.00, 98.00]  # Accord sombre dissonant
+        decay = 3.6
+        c_amp = 0.28
+    elif "REUSSITE" in verdict:
+        freqs = [587.33, 880.00]  # Quinte claire (Re - La)
+        decay = 4.5
+        c_amp = 0.20
+    else:
+        freqs = [220.00, 164.81]  # Quarte sourde
+        decay = 5.5
+        c_amp = 0.20
+
+    for k in range(n_samples - chime_start):
+        dt = k / float(rate)
+        env = min(1.0, dt * 60.0) * math.exp(-dt * decay)
+        val = sum(math.sin(2.0 * math.pi * f * dt) for f in freqs)
+        buf[chime_start + k] += c_amp * env * val
+
+    pcm = array.array("h", (max(-32767, min(32767, int(v * 30000.0))) for v in buf))
+    with wave.open(dest_path, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(pcm.tobytes())
+
+
+def spawn_dice_overlay_async(cfg: dict, roll_info: dict):
+    """Lance l'animation d20 3D click-through dans un sous-processus GUI isole (4.4 s) sans bloquer Skyrim."""
+    if sys.platform != "win32":
+        return
+    try:
+        b64 = base64.b64encode(json.dumps(roll_info, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        py_exe = sys.executable
+        pyw = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
+        runner = pyw if os.path.isfile(pyw) else py_exe
+        cmd = [runner, os.path.abspath(__file__), "--dice-overlay", b64]
+        if not bool(cfg.get("play_remote_audio", True)):
+            cmd.append("--mute")
+        subprocess.Popen(cmd, cwd=BASE_DIR, creationflags=0x08000000)
+    except Exception as e:
+        print(f"[D20 OVERLAY ERR] {e}")
+
+
+def run_dice_overlay_window(b64_payload: str, mute_sfx: bool = False):
+    """Affiche un vrai icosaedre 3D (d20) anime a 60 FPS par-dessus Skyrim sans voler la souris/clavier."""
+    import tkinter as tk
+
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
+    info = json.loads(base64.b64decode(b64_payload.encode("ascii")).decode("utf-8"))
+    player = str(info.get("player", "Aventurier"))
+    target_npc = str(info.get("target_npc", "")).strip()
+    skill = str(info.get("skill", "Persuasion"))
+    raw_roll = int(info.get("raw_roll", 10))
+    bonus = int(info.get("bonus", 0))
+    total = int(info.get("total", raw_roll + bonus))
+    verdict = str(info.get("verdict", "REUSSITE"))
+
+    # Palette selon le resultat final
+    if raw_roll == 20:
+        base_rgb = (245, 178, 35)     # Or critique
+        edge_hex = "#fef08a"
+        accent_hex = "#fbbf24"
+        num_hex = "#ffffff"
+    elif raw_roll == 1:
+        base_rgb = (185, 32, 38)      # Cramoisi echec critique
+        edge_hex = "#fca5a5"
+        accent_hex = "#ef4444"
+        num_hex = "#fee2e2"
+    elif "REUSSITE" in verdict:
+        base_rgb = (24, 145, 108)     # Emeraude nordique
+        edge_hex = "#6ee7b7"
+        accent_hex = "#10b981"
+        num_hex = "#ecfdf5"
+    else:
+        base_rgb = (75, 92, 120)      # Acier sombre
+        edge_hex = "#cbd5e1"
+        accent_hex = "#f59e0b"
+        num_hex = "#f8fafc"
+
+    neutral_rgb = (52, 74, 112)       # Bleu acier pendant que le de roule
+
+    # Lance le bruitage de de en arriere-plan
+    if winsound and not mute_sfx:
+        try:
+            sfx_fp = os.path.join(BASE_DIR, "_dice_sfx.wav")
+            _generate_dice_sfx_wav(sfx_fp, raw_roll, verdict)
+            winsound.PlaySound(sfx_fp, winsound.SND_FILENAME | winsound.SND_ASYNC)
+        except Exception:
+            pass
+
+    CHROMA = "#010203"
+    W, H = 440, 320
+    root = tk.Tk()
+    root.overrideredirect(True)
+    root.configure(bg=CHROMA)
+    root.wm_attributes("-topmost", True)
+    root.wm_attributes("-transparentcolor", CHROMA)
+
+    sw = root.winfo_screenwidth()
+    sh = root.winfo_screenheight()
+    pos_x = (sw - W) // 2
+    pos_y = max(36, int(sh * 0.11))
+    root.geometry(f"{W}x{H}+{pos_x}+{pos_y}")
+    root.update_idletasks()
+
+    # Rend la fenetre 100% click-through et sans prise de focus (Skyrim garde souris + clavier !)
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetParent(root.winfo_id()) or root.winfo_id()
+        GWL_EXSTYLE = -20
+        WS_EX_LAYERED = 0x00080000
+        WS_EX_TRANSPARENT = 0x00000020
+        WS_EX_TOOLWINDOW = 0x00000080
+        WS_EX_NOACTIVATE = 0x08000000
+        get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+        set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+        ex = get_long(hwnd, GWL_EXSTYLE)
+        set_long(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+    except Exception:
+        pass
+
+    cv = tk.Canvas(root, width=W, height=H, bg=CHROMA, highlightthickness=0, bd=0)
+    cv.pack(fill="both", expand=True)
+
+    # Geometrie exacte d'un icosaedre regulier (12 sommets, 20 faces triangulaires)
+    phi = (1.0 + math.sqrt(5.0)) / 2.0
+    raw_verts = [
+        (-1, phi, 0), (1, phi, 0), (-1, -phi, 0), (1, -phi, 0),
+        (0, -1, phi), (0, 1, phi), (0, -1, -phi), (0, 1, -phi),
+        (phi, 0, -1), (phi, 0, 1), (-phi, 0, -1), (-phi, 0, 1),
+    ]
+    norm = math.sqrt(1.0 + phi * phi)
+    verts = [(x / norm, y / norm, z / norm) for x, y, z in raw_verts]
+    faces = [
+        (0, 11, 5), (0, 5, 1), (0, 1, 7), (0, 7, 10), (0, 10, 11),
+        (1, 5, 9), (5, 11, 4), (11, 10, 2), (10, 7, 6), (7, 1, 8),
+        (3, 9, 4), (3, 4, 2), (3, 2, 6), (3, 6, 8), (3, 8, 9),
+        (4, 9, 5), (2, 4, 11), (6, 2, 10), (8, 6, 7), (9, 8, 1),
+    ]
+
+    # Orientation finale : aligne la normale de la face 15 (4, 9, 5) exactement face camera (0, 0, +1)
+    fx = (verts[4][0] + verts[9][0] + verts[5][0]) / 3.0
+    fy = (verts[4][1] + verts[9][1] + verts[5][1]) / 3.0
+    fz = (verts[4][2] + verts[9][2] + verts[5][2]) / 3.0
+    target_ry = -math.atan2(fx, fz)
+    fz1 = fx * math.sin(target_ry) + fz * math.cos(target_ry)
+    target_rx = math.atan2(fy, fz1)
+
+    def rot3d(pt, rx, ry, rz):
+        x, y, z = pt
+        cy, sy = math.cos(ry), math.sin(ry)
+        x, z = x * cy + z * sy, -x * sy + z * cy
+        cx, sx = math.cos(rx), math.sin(rx)
+        y, z = y * cx - z * sx, y * sx + z * cx
+        cz, sz = math.cos(rz), math.sin(rz)
+        x, y = x * cz - y * sz, x * sz + y * cz
+        return x, y, z
+
+    t_start = time.perf_counter()
+    ROLL_DUR = 1.35
+    TOTAL_DUR = 4.50
+    cx_base, cy_base = W // 2, 118
+    RADIUS = 74.0
+    rng = random.Random(raw_roll * 31 + 7)
+    sparks = [(rng.uniform(0, 2 * math.pi), rng.uniform(82, 116), rng.uniform(2, 4)) for _ in range(18)]
+
+    def render_frame():
+        t = time.perf_counter() - t_start
+        if t >= TOTAL_DUR:
+            root.destroy()
+            return
+
+        cv.delete("all")
+        rolling = t < ROLL_DUR
+        if rolling:
+            u = 1.0 - (t / ROLL_DUR)
+            ease = u ** 2.35
+            rx = target_rx + ease * 11.5
+            ry = target_ry + ease * 14.2
+            rz = ease * 7.8
+            bounce_y = -abs(math.sin(t * 9.8)) * 22.0 * u
+            rgb = neutral_rgb
+            border_c = "#93c5fd"
+            shown_num = str(((int(t * 24) * 7 + raw_roll) % 20) + 1)
+        else:
+            settled_t = t - ROLL_DUR
+            pulse = math.exp(-settled_t * 4.5) * math.sin(settled_t * 22.0) * 0.06
+            rx, ry, rz = target_rx + pulse, target_ry, 0.0
+            bounce_y = 0.0
+            rgb = base_rgb
+            border_c = edge_hex
+            shown_num = str(raw_roll)
+
+            # Halo lumineux lors de l'arret du de
+            halo_r = int(RADIUS + 12 + min(18.0, settled_t * 26.0))
+            cv.create_oval(
+                cx_base - halo_r, cy_base - halo_r, cx_base + halo_r, cy_base + halo_r,
+                outline=accent_hex, width=2 if raw_roll not in (1, 20) else 3,
+            )
+            if raw_roll == 20:
+                for ang, dist, sr in sparks:
+                    a = ang + settled_t * 1.4
+                    sx = cx_base + math.cos(a) * (dist + math.sin(settled_t * 5 + ang) * 6)
+                    sy = cy_base + math.sin(a) * (dist * 0.85)
+                    cv.create_oval(sx - sr, sy - sr, sx + sr, sy + sr, fill="#fef08a", outline="")
+
+        # Ombre portee sous le de
+        sh_w = int(56 - bounce_y * 0.5)
+        cv.create_oval(cx_base - sh_w, cy_base + 74, cx_base + sh_w, cy_base + 88, fill="#06090f", outline="")
+
+        # Projection 3D + tri des 20 faces (algorithme du peintre)
+        rverts = [rot3d(v, rx, ry, rz) for v in verts]
+        draw_faces = []
+        lx, ly, lz = -0.38, -0.52, 0.76
+        for i0, i1, i2 in faces:
+            v0, v1, v2 = rverts[i0], rverts[i1], rverts[i2]
+            ux, uy, uz = v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]
+            vx, vy, vz = v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]
+            nx = uy * vz - uz * vy
+            ny = uz * vx - ux * vz
+            nz = ux * vy - uy * vx
+            # Oriente la normale vers l'exterieur (produit scalaire avec le centre de la face)
+            mx, my, mz = (v0[0] + v1[0] + v2[0]) / 3.0, (v0[1] + v1[1] + v2[1]) / 3.0, (v0[2] + v1[2] + v2[2]) / 3.0
+            if nx * mx + ny * my + nz * mz < 0:
+                nx, ny, nz = -nx, -ny, -nz
+            if nz <= -0.05:
+                continue  # Back-face culling
+            nl = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
+            nx, ny, nz = nx / nl, ny / nl, nz / nl
+            light = max(0.28, min(1.18, 0.35 + 0.82 * max(0.0, nx * lx + ny * ly + nz * lz)))
+            cr = max(0, min(255, int(rgb[0] * light)))
+            cg = max(0, min(255, int(rgb[1] * light)))
+            cb = max(0, min(255, int(rgb[2] * light)))
+            fill_hex = f"#{cr:02x}{cg:02x}{cb:02x}"
+            pts = []
+            for vx3, vy3, vz3 in (v0, v1, v2):
+                persp = 3.4 / (3.4 - vz3)
+                px = cx_base + vx3 * RADIUS * persp
+                py = (cy_base + bounce_y) + vy3 * RADIUS * persp
+                pts.extend((px, py))
+            draw_faces.append((mz, pts, fill_hex))
+
+        draw_faces.sort(key=lambda item: item[0])
+        for _mz, pts, fill_hex in draw_faces:
+            cv.create_polygon(pts, fill=fill_hex, outline=border_c, width=1.5)
+
+        # Chiffre au centre du de
+        num_y = int(cy_base + bounce_y)
+        cv.create_text(cx_base + 1, num_y + 2, text=shown_num, fill="#05070c", font=("Segoe UI", 26 if not rolling else 21, "bold"))
+        cv.create_text(cx_base, num_y, text=shown_num, fill=num_hex if not rolling else "#e2e8f0", font=("Segoe UI", 26 if not rolling else 21, "bold"))
+
+        # Banniere JDR style Skyrim en bas
+        bx0, by0, bx1, by1 = 22, 214, W - 22, 304
+        cv.create_rectangle(bx0, by0, bx1, by1, fill="#0d131f", outline=accent_hex if not rolling else "#3b82f6", width=2)
+        cv.create_rectangle(bx0 + 4, by0 + 4, bx1 - 4, by1 - 4, fill="", outline="#1e293b", width=1)
+
+        target_lbl = f"  →  {target_npc}" if target_npc else ""
+        hdr_txt = f"🎲  {player.upper()}  •  {skill.upper()}{target_lbl}"
+        cv.create_text(W // 2, by0 + 24, text=hdr_txt, fill="#cbd5e1", font=("Segoe UI", 10, "bold"))
+
+        if rolling:
+            sub_txt = "Le dé roule..."
+            sub_col = "#93c5fd"
+        else:
+            b_str = f" + {bonus}" if bonus > 0 else (f" - {abs(bonus)}" if bonus < 0 else "")
+            sub_txt = f"d20 ({raw_roll}){b_str}  =  {total}   •   {verdict}"
+            sub_col = accent_hex
+        cv.create_text(W // 2, by0 + 58, text=sub_txt, fill=sub_col, font=("Segoe UI", 13, "bold"))
+
+        root.after(16, render_frame)
+
+    render_frame()
+    root.mainloop()
+
+
+# ---------------- RACCOURCI CLAVIER EN JEU (SANS ALT+TAB) ----------------
+HOTKEY_VK_MAP = {
+    "F7": 0x76,
+    "F8": 0x77,
+    "F9": 0x78,
+    "F10": 0x79,
+}
+
+
+def _is_skyrim_foreground() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return False
+        buf = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(hwnd, buf, 256)
+        title = (buf.value or "").lower()
+        return "skyrim" in title
+    except Exception:
+        return False
+
+
+def hotkey_watcher_loop(state: CoopState, stop_event: threading.Event):
+    """Permet de lancer un jet de d20 directement depuis Skyrim (ex: touche F9) sur le PNJ en face de soi."""
+    if sys.platform != "win32":
+        return
+    user32 = ctypes.windll.user32
+    was_down = False
+    last_roll_ts = 0.0
+    while not stop_event.is_set():
+        try:
+            hk_name = str(state.cfg.get("dice_hotkey", "F9") or "F9").strip().upper()
+            vk = HOTKEY_VK_MAP.get(hk_name)
+            if not vk:
+                was_down = False
+                time.sleep(0.25)
+                continue
+            is_down = bool(user32.GetAsyncKeyState(vk) & 0x8000)
+            if is_down and not was_down and (time.time() - last_roll_ts > 2.0):
+                if _is_skyrim_foreground():
+                    last_roll_ts = time.time()
+                    # Trouve automatiquement le PNJ le plus proche devant le joueur
+                    nearest_npc = ""
+                    try:
+                        chars = fetch_skyrimnet_nearby_characters(state.cfg.get("skyrimnet_url", ""), timeout=1.2)
+                        valid = [
+                            c for c in (chars or [])
+                            if not c.get("isPlayer") and not c.get("isVirtual") and not is_known_human_name(state.cfg, c.get("name"))
+                        ]
+                        if valid:
+                            valid.sort(key=lambda c: float(c.get("distance", 999999) or 999999))
+                            if _api_distance_to_meters(state.cfg, valid[0].get("distance", 0)) <= 15.0:
+                                nearest_npc = str(valid[0].get("name") or "").strip()
+                    except Exception:
+                        pass
+                    skill = str(state.cfg.get("dice_hotkey_skill", "Persuasion") or "Persuasion")
+                    bonus = int(state.cfg.get("dice_hotkey_bonus", 0) or 0)
+                    print(f"[HOTKEY {hk_name}] Jet de d20 declenche en jeu ({skill} -> {nearest_npc or 'Groupe'})")
+                    _dispatch_relay_event_locally_direct_roll(state.cfg, nearest_npc, skill, bonus)
+            was_down = is_down
+        except Exception:
+            pass
+        time.sleep(0.06)
+
+
+def _dispatch_relay_event_locally_direct_roll(cfg, target_npc: str, skill: str, bonus: int):
+    port = int(cfg.get("listen_port", 8765))
+    headers = {"Content-Type": "application/json"}
+    tok = _auth_token(cfg)
+    if tok:
+        headers["X-Coop-Token"] = tok
+    body = json.dumps({
+        "target_npc": target_npc,
+        "skill": skill,
+        "bonus": bonus,
+        "intent": "",
+        "trigger_npc": True,
+    }).encode("utf-8")
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/jdr-roll", data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            r.read()
+    except Exception as e:
+        print(f"[HOTKEY ROLL ERR] {e}")
 
 
 def main():
@@ -1958,6 +2387,8 @@ def main():
     t.start()
     t2 = threading.Thread(target=overlay_watcher_loop, args=(state, stop_event), daemon=True)
     t2.start()
+    t_hk = threading.Thread(target=hotkey_watcher_loop, args=(state, stop_event), daemon=True)
+    t_hk.start()
     if is_relay_mode(state.cfg):
         t3 = threading.Thread(target=relay_poll_loop, args=(state, stop_event), daemon=True)
         t3.start()
@@ -1974,4 +2405,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--dice-overlay":
+        run_dice_overlay_window(sys.argv[2], mute_sfx=("--mute" in sys.argv[3:]))
+        sys.exit(0)
     main()

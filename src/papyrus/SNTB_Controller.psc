@@ -11,6 +11,7 @@ Float Property SCAN_INTERVAL = 3.0 AutoReadOnly
 
 Faction _snBlacklistFaction = None
 Faction _sntbRemoteFaction = None
+Actor _pendingAnimResetActor = None
 Bool _initialized = False
 
 Event OnInit()
@@ -34,6 +35,13 @@ Function InitializeBridge()
 EndFunction
 
 Event OnUpdate()
+    If _pendingAnimResetActor
+        Actor toReset = _pendingAnimResetActor
+        _pendingAnimResetActor = None
+        If !toReset.IsInCombat() && !toReset.IsWeaponDrawn()
+            Debug.SendAnimationEvent(toReset, "IdleForceDefaultState")
+        EndIf
+    EndIf
     ScanRemotePlayers()
     RegisterForSingleUpdate(SCAN_INTERVAL)
 EndEvent
@@ -351,9 +359,34 @@ Int Function RollD20Check(String playerName, String targetNpcName, String skillN
     If targetNpcName != ""
         targetNpc = SkyrimNetApi.FindActorByName(targetNpcName)
     EndIf
+
+    Actor kLocal = Game.GetPlayer()
+    String localName = ""
+    If kLocal
+        localName = kLocal.GetDisplayName()
+    EndIf
+
+    Actor animActor = None
     Actor rollerActor = FindRemotePlayerActor(playerName)
-    If !rollerActor
-        rollerActor = Game.GetPlayer()
+    If rollerActor
+        animActor = rollerActor
+    ElseIf kLocal && (playerName == "" || playerName == localName)
+        rollerActor = kLocal
+        animActor = kLocal
+    Else
+        rollerActor = kLocal
+    EndIf
+
+    ; Animation 3D visible en jeu sur l'avatar du lanceur (reinitialisee proprement au prochain OnUpdate)
+    If animActor && !animActor.IsInCombat() && !animActor.IsWeaponDrawn()
+        String animEv = "IdleSalute"
+        If verdictLabel == "REUSSITE CRITIQUE"
+            animEv = "IdleApplaud4"
+        ElseIf verdictLabel == "ECHEC CRITIQUE" || verdictLabel == "ECHEC"
+            animEv = "IdleWipeBrow"
+        EndIf
+        Debug.SendAnimationEvent(animActor, animEv)
+        _pendingAnimResetActor = animActor
     EndIf
 
     If triggerNpcReaction && targetNpc

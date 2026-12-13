@@ -112,6 +112,8 @@ def setup_pc_dir(base_tmp, folder_name, player_name, port, voice_preset):
         "poll_interval_sec": 0.2,
         "hear_distance_m": 0,  # pas de filtrage distance hors jeu
         "play_remote_audio": False,  # pas de son haut-parleur pendant l'autotest
+        "show_dice_overlay": False,  # pas de popup GUI pendant l'autotest CI
+        "dice_hotkey": "Aucune",
         "my_voice": {"kind": "preset", "voice_id": voice_preset, "wav_path": ""},
     }
     with open(os.path.join(pc_dir, "config.json"), "w", encoding="utf-8") as f:
