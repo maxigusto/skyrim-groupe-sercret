@@ -131,8 +131,8 @@ class CoopLauncherApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("SkyrimNet Together — Lanceur Coop JDR")
-        self.root.geometry("920x700")
-        self.root.minsize(820, 620)
+        self.root.geometry("940x760")
+        self.root.minsize(840, 680)
         self.root.configure(bg=BG)
 
         self.cfg = load_config()
@@ -384,8 +384,39 @@ class CoopLauncherApp:
         self.ent_token = self._make_entry(token_frame, width=28)
         self.ent_token.pack(side="left")
 
+        # --- Bloc Voix Custom (synchronisee automatiquement a tous les amis !) ---
+        v_box = tk.Frame(form, bg=INPUT_BG, padx=10, pady=8, highlightthickness=1, highlightbackground="#2b3345")
+        v_box.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(6, 4))
+        tk.Label(v_box, text="🎙 Ma Voix Custom (envoyée automatiquement à tous mes amis)", bg=INPUT_BG, fg="#93c5fd", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+
+        v_r1 = tk.Frame(v_box, bg=INPUT_BG)
+        v_r1.pack(fill="x", pady=(4, 2))
+        self.var_vkind = tk.StringVar(value="none")
+        tk.Radiobutton(v_r1, text="Par défaut", variable=self.var_vkind, value="none", bg=INPUT_BG, fg=FG, selectcolor=CARD, activebackground=INPUT_BG).pack(side="left", padx=(0, 10))
+        tk.Radiobutton(v_r1, text="Voix Skyrim :", variable=self.var_vkind, value="preset", bg=INPUT_BG, fg=FG, selectcolor=CARD, activebackground=INPUT_BG).pack(side="left")
+        self.var_vpreset = tk.StringVar(value="maleeventoned")
+        ttk.Combobox(
+            v_r1,
+            textvariable=self.var_vpreset,
+            width=18,
+            values=[
+                "maleeventoned", "maleyoungeager", "malebrute", "malekhajiit", "maleargonian",
+                "maleelfhaughty", "maleslycynical", "malecommander", "malenord",
+                "femaleyoungeager", "femaleeventoned", "femalenord", "femalesultry", "dlc1seranavoice",
+            ],
+        ).pack(side="left", padx=(4, 14))
+        tk.Radiobutton(v_r1, text="Fichier .wav cloné (5-15 s) :", variable=self.var_vkind, value="wav", bg=INPUT_BG, fg=FG, selectcolor=CARD, activebackground=INPUT_BG).pack(side="left")
+
+        v_r2 = tk.Frame(v_box, bg=INPUT_BG)
+        v_r2.pack(fill="x", pady=(2, 0))
+        self.ent_vwav = self._make_entry(v_r2, width=42)
+        self.ent_vwav.pack(side="left", padx=(0, 6))
+        self._make_btn(v_r2, "📂 Choisir .wav", self.browse_voice_wav, bg="#374151").pack(side="left", padx=(0, 6))
+        self._make_btn(v_r2, "🔊 Tester", self.test_my_voice_ui, bg="#7c3aed").pack(side="left", padx=(0, 6))
+        self._make_btn(v_r2, "📡 Envoyer aux amis", self.broadcast_my_voice_ui, bg="#0891b2").pack(side="left")
+
         act_row = tk.Frame(form, bg=CARD)
-        act_row.grid(row=9, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        act_row.grid(row=10, column=0, columnspan=2, sticky="w", pady=(8, 0))
         self._make_btn(act_row, "💾 Sauvegarder la configuration", self.save_ui_config, bg=GREEN).pack(side="left", padx=(0, 8))
         self._make_btn(act_row, "🛡 Ouvrir le Pare-feu Windows (port 8765)", self.open_firewall, bg="#4b5563").pack(side="left", padx=4)
 
@@ -706,6 +737,57 @@ class CoopLauncherApp:
         if hasattr(self, "ent_op_player"):
             self.ent_op_player.delete(0, "end")
             self.ent_op_player.insert(0, str(self.cfg.get("player_name", "")))
+        my_v = self.cfg.get("my_voice") or {}
+        if hasattr(self, "var_vkind"):
+            k = my_v.get("kind", "none")
+            self.var_vkind.set(k if k in ("preset", "wav") else "none")
+            if my_v.get("voice_id"):
+                self.var_vpreset.set(my_v["voice_id"])
+            self.ent_vwav.delete(0, "end")
+            if my_v.get("wav_path"):
+                self.ent_vwav.insert(0, my_v["wav_path"])
+
+    def browse_voice_wav(self):
+        fp = filedialog.askopenfilename(
+            title="Choisis un extrait vocal .wav (5 à 15 secondes de voix claire, <= 4 Mo)",
+            filetypes=[("Fichier audio WAV", "*.wav")],
+        )
+        if fp:
+            fp = os.path.normpath(fp)
+            self.ent_vwav.delete(0, "end")
+            self.ent_vwav.insert(0, fp)
+            self.var_vkind.set("wav")
+
+    def _current_ui_voice_profile(self) -> dict:
+        k = self.var_vkind.get() if hasattr(self, "var_vkind") else "none"
+        if k == "preset":
+            return {"kind": "preset", "voice_id": self.var_vpreset.get().strip() or "maleeventoned"}
+        if k == "wav":
+            return {"kind": "wav", "wav_path": self.ent_vwav.get().strip()}
+        return {"kind": "none"}
+
+    def test_my_voice_ui(self):
+        prof = self._current_ui_voice_profile()
+        if prof.get("kind") == "wav" and not os.path.isfile(prof.get("wav_path", "")):
+            messagebox.showwarning("Fichier .wav manquant", "Sélectionne d'abord un fichier .wav valide.")
+            return
+        port = self.cfg.get("listen_port", 8765)
+        try:
+            http_post_json(f"http://127.0.0.1:{port}/test-voice", {"profile": prof})
+            self._log(f"[VOIX CUSTOM] Test PocketTTS lancé ({prof.get('kind')}) — Skyrim doit être lancé pour entendre.")
+        except Exception as e:
+            messagebox.showerror("Passerelle hors ligne", f"Démarre d'abord la passerelle (et Skyrim).\n({e})")
+
+    def broadcast_my_voice_ui(self):
+        self.cfg["my_voice"] = self._current_ui_voice_profile()
+        save_config(self.cfg)
+        port = self.cfg.get("listen_port", 8765)
+        try:
+            http_post_json(f"http://127.0.0.1:{port}/broadcast-my-voice", {})
+            self._log("[VOIX CUSTOM] Ta voix a été envoyée à tous tes amis connectés !")
+            messagebox.showinfo("Voix partagée", "Ta voix custom a été envoyée à tous tes amis !")
+        except Exception as e:
+            messagebox.showerror("Passerelle hors ligne", f"Sauvegardé localement. Démarre la passerelle pour l'envoyer aux amis.\n({e})")
 
     def browse_overwrite(self):
         d = filedialog.askdirectory(title="Sélectionne le dossier 'overwrite' de ton Mod Organizer 2")
@@ -758,6 +840,8 @@ class CoopLauncherApp:
                 self.cfg["hear_distance_m"] = 20.0
         if hasattr(self, "ent_token"):
             self.cfg["auth_token"] = self.ent_token.get().strip()
+        if hasattr(self, "var_vkind"):
+            self.cfg["my_voice"] = self._current_ui_voice_profile()
         global AUTH_TOKEN
         AUTH_TOKEN = str(self.cfg.get("auth_token", "") or "").strip()
 

@@ -853,6 +853,216 @@ def run_mj_ai_order(state: CoopState, order_text: str, no_spoiler: bool = True, 
     }
 
 
+FRIEND_VOICES_DIR = os.path.join(BASE_DIR, "friend_voices")
+FRIEND_VOICES_JSON = os.path.join(BASE_DIR, "friend_voices.json")
+FRIEND_VOICES_LOCK = threading.Lock()
+
+
+def load_friend_voices() -> dict:
+    if os.path.exists(FRIEND_VOICES_JSON):
+        try:
+            with open(FRIEND_VOICES_JSON, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                return d
+        except Exception:
+            pass
+    return {}
+
+
+def save_friend_voices(mapping: dict):
+    os.makedirs(FRIEND_VOICES_DIR, exist_ok=True)
+    with open(FRIEND_VOICES_JSON, "w", encoding="utf-8") as f:
+        json.dump(mapping, f, indent=2, ensure_ascii=False)
+
+
+def apply_friend_voice_locally(cfg, names: list, kind: str, voice_id: str = "", wav_bytes: bytes = None, sha256_hex: str = ""):
+    clean_names = [str(n).strip() for n in names if str(n or "").strip()]
+    if not clean_names:
+        return False
+    primary = clean_names[0]
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "_", primary.lower()).strip("_") or "friend"
+
+    with FRIEND_VOICES_LOCK:
+        mapping = load_friend_voices()
+        if kind == "wav" and wav_bytes:
+            if len(wav_bytes) > 4_500_000 or wav_bytes[:4] != b"RIFF":
+                print(f"[VOIX CUSTOM] Fichier WAV invalide ou trop lourd pour {primary}")
+                return False
+            os.makedirs(FRIEND_VOICES_DIR, exist_ok=True)
+            local_wav = os.path.abspath(os.path.join(FRIEND_VOICES_DIR, f"{safe}.wav"))
+            with open(local_wav, "wb") as wf:
+                wf.write(wav_bytes)
+            sn_ov = cfg.get("skyrimnet_overwrite_dir", "")
+            sn_v_id = f"sntb_{safe}"
+            if sn_ov and os.path.isdir(os.path.dirname(sn_ov)):
+                try:
+                    sn_voices = os.path.join(sn_ov, "voices")
+                    os.makedirs(sn_voices, exist_ok=True)
+                    with open(os.path.join(sn_voices, f"{sn_v_id}.wav"), "wb") as sf:
+                        sf.write(wav_bytes)
+                except Exception:
+                    pass
+            entry = {
+                "player": primary,
+                "kind": "wav",
+                "voice_id": sn_v_id,
+                "wav_path": local_wav,
+                "sha256": sha256_hex or hashlib.sha256(wav_bytes).hexdigest(),
+            }
+            for nm in clean_names:
+                mapping[nm.lower()] = entry
+                call_sntb_async(cfg, "RegisterFriendVoice", [nm, sn_v_id])
+            save_friend_voices(mapping)
+            print(f"[VOIX CUSTOM] Voix WAV clonee recue pour {clean_names} -> {local_wav}")
+            return True
+
+        if kind == "preset" and voice_id:
+            entry = {"player": primary, "kind": "preset", "voice_id": voice_id.strip()}
+            for nm in clean_names:
+                mapping[nm.lower()] = entry
+                call_sntb_async(cfg, "RegisterFriendVoice", [nm, voice_id.strip()])
+            save_friend_voices(mapping)
+            print(f"[VOIX CUSTOM] Voix Skyrim '{voice_id}' enregistree pour {clean_names}")
+            return True
+    return False
+
+
+def build_my_voice_sync_payload(cfg) -> dict:
+    my_v = cfg.get("my_voice") or {}
+    kind = str(my_v.get("kind", "")).strip()
+    if kind not in ("wav", "preset"):
+        return {}
+    cfg_name = str(cfg.get("player_name", "")).strip()
+    live_name = str(read_live_papyrus_state(cfg).get("string", {}).get("local_player", "")).strip()
+    aliases = []
+    for n in (live_name, cfg_name):
+        if n and n not in aliases:
+            aliases.append(n)
+    if not aliases:
+        return {}
+
+    if kind == "preset":
+        vid = str(my_v.get("voice_id", "")).strip()
+        if not vid:
+            return {}
+        return {"player": aliases[0], "aliases": aliases, "kind": "preset", "voice_id": vid}
+
+    wav_path = str(my_v.get("wav_path", "")).strip()
+    if not wav_path or not os.path.isfile(wav_path):
+        return {}
+    raw = open(wav_path, "rb").read()
+    if len(raw) > 4_500_000 or raw[:4] != b"RIFF":
+        print(f"[VOIX CUSTOM] Attention: '{wav_path}' doit etre un .wav valide <= 4.5 Mo.")
+        return {}
+    return {
+        "player": aliases[0],
+        "aliases": aliases,
+        "kind": "wav",
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "wav_b64": base64.b64encode(raw).decode("ascii"),
+    }
+
+
+def broadcast_my_voice_async(cfg, is_reply: bool = False):
+    def _send():
+        payload = build_my_voice_sync_payload(cfg)
+        if payload:
+            if is_reply:
+                payload["_is_reply"] = True
+            ok = send_to_peer(cfg, "/sync-voice", payload)
+            print(f"[VOIX CUSTOM] Diffusion de ma voix ({payload.get('kind')}) aux amis -> ok={ok}")
+    threading.Thread(target=_send, daemon=True).start()
+
+
+def _stream_and_play_audio_id(sn_url: str, audio_id: str, is_v142: bool = True):
+    if not audio_id:
+        return False
+    stream_eps = ["/audio?api=stream&id=", "/test?api=audio&id="] if is_v142 else ["/test?api=audio&id=", "/audio?api=stream&id="]
+    for s_ep in stream_eps:
+        try:
+            req3 = urllib.request.Request(f"{sn_url}{s_ep}{audio_id}")
+            with urllib.request.urlopen(req3, timeout=10) as resp3:
+                wav_bytes = resp3.read()
+            if wav_bytes and wav_bytes[:4] == b"RIFF":
+                play_wav_bytes_async(wav_bytes)
+                return True
+        except Exception:
+            continue
+    if is_v142:
+        try:
+            req_play = urllib.request.Request(
+                f"{sn_url}/audio?api=play",
+                data=json.dumps({"id": audio_id}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            urllib.request.urlopen(req_play, timeout=5).close()
+            return True
+        except Exception:
+            pass
+    return False
+
+
+def synthesize_custom_voice_profile(cfg, profile: dict, speaker_name: str, text: str) -> bool:
+    """Joue un texte avec une voix custom d'ami (clonage .wav zero-shot OU preset Skyrim via VirtualNPC)."""
+    sn_url = cfg["skyrimnet_url"].rstrip("/")
+    kind = profile.get("kind")
+
+    # A) Clonage WAV direct via /voice-samples?api=test-tts&format=asset_id (SkyrimNet 1.4.2)
+    if kind == "wav":
+        wav_path = profile.get("wav_path", "")
+        if wav_path and os.path.isfile(wav_path):
+            body = json.dumps({
+                "voice_type_id": "maleeventoned",
+                "sample_path": os.path.abspath(wav_path),
+                "test_text": str(text).strip(),
+            }).encode("utf-8")
+            try:
+                req = urllib.request.Request(
+                    f"{sn_url}/voice-samples?api=test-tts&format=asset_id",
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    res = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                if res.get("audio_id") and _stream_and_play_audio_id(sn_url, res["audio_id"], True):
+                    print(f"[POCKETTTS CUSTOM WAV] '{speaker_name}' lu avec {os.path.basename(wav_path)}")
+                    return True
+            except Exception as e:
+                print(f"[POCKETTTS CUSTOM WAV] Fallback VirtualNPC ({e})")
+
+    # B) Preset Skyrim (ou fallback WAV dans SkyrimNet/voices/) via VirtualNPC
+    vid = profile.get("voice_id", "")
+    if vid:
+        pstate = read_live_papyrus_state(cfg)
+        vuuid = pstate.get("string", {}).get(f"vvoice_{speaker_name}", "")
+        if not vuuid:
+            call_sntb_quest(cfg, "RegisterFriendVoice", [speaker_name, vid])
+            time.sleep(0.15)
+            vuuid = read_live_papyrus_state(cfg).get("string", {}).get(f"vvoice_{speaker_name}", "")
+        if not vuuid:
+            vuuid = resolve_actor_uuid_for_tts(cfg, f"Voix_{speaker_name}")
+        if vuuid:
+            for uv in ([vuuid, "0x" + vuuid] if not str(vuuid).lower().startswith("0x") else [vuuid]):
+                try:
+                    req2 = urllib.request.Request(
+                        f"{sn_url}/config?api=test-tts",
+                        data=json.dumps({"text": str(text).strip(), "actorUUID": uv}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req2, timeout=10) as resp2:
+                        res = json.loads(resp2.read().decode("utf-8", errors="ignore"))
+                    if res.get("audio_id") and _stream_and_play_audio_id(sn_url, res["audio_id"], True):
+                        print(f"[POCKETTTS PRESET] '{speaker_name}' lu avec VirtualNPC {vid} ({uv})")
+                        return True
+                except Exception:
+                    continue
+    return False
+
+
 def resolve_actor_uuid_for_tts(cfg, speaker_name: str):
     """
     Resout l'actorUUID exact d'un PNJ (ex: Gerdur, Sven, Frodnar, Narrator) pour PocketTTS 1.4.2 / 1.3.1.
@@ -919,6 +1129,14 @@ def play_pockettts_for_speaker_async(cfg, speaker_name, text):
         return
     def _run():
         try:
+            # 0) Verifie d'abord si ce speaker est un ami avec une voix custom configuree / synchronisee !
+            sp_key = str(speaker_name or "").strip().lower()
+            if sp_key:
+                fvoices = load_friend_voices()
+                prof = fvoices.get(sp_key)
+                if prof and synthesize_custom_voice_profile(cfg, prof, speaker_name, text):
+                    return
+
             sn_url = cfg["skyrimnet_url"].rstrip("/")
             char_uuid = resolve_actor_uuid_for_tts(cfg, speaker_name)
             print(f"[POCKETTTS] '{speaker_name}' -> actorUUID={char_uuid or 'NON_TROUVE(Player)'}")
@@ -1150,6 +1368,10 @@ def make_handler(state: CoopState):
                         "remote_count": read_live_papyrus_state(state.cfg).get("int", {}).get("remote_count", 0),
                         "papyrus_live_state": read_live_papyrus_state(state.cfg),
                         "players": state.players,
+                        "friend_voices": {
+                            k: {"player": v.get("player"), "kind": v.get("kind"), "voice_id": v.get("voice_id")}
+                            for k, v in load_friend_voices().items()
+                        },
                         "opinions": state.opinions,
                         "recent_history": state.shared_history[-10:],
                     }
@@ -1176,7 +1398,10 @@ def make_handler(state: CoopState):
             self._send_json(404, {"error": "not_found"})
 
         def do_POST(self):
-            length = int(self.headers.get("Content-Length", "0"))
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            if length < 0 or length > 7_000_000:
+                self._send_json(413, {"error": "payload_too_large"})
+                return
             raw = self.rfile.read(length) if length > 0 else b"{}"
             try:
                 data = json.loads(raw.decode("utf-8"))
@@ -1422,6 +1647,51 @@ def make_handler(state: CoopState):
                 self._send_json(200, {"ok": True, "context": gather_live_mj_context(state)})
                 return
 
+            if self.path == "/sync-voice":
+                player = str(data.get("player", "")).strip()
+                aliases = data.get("aliases") if isinstance(data.get("aliases"), list) else [player]
+                kind = str(data.get("kind", "")).strip()
+                ok = False
+                if kind == "wav" and data.get("wav_b64"):
+                    try:
+                        wb = base64.b64decode(data["wav_b64"])
+                    except Exception:
+                        self._send_json(400, {"ok": False, "error": "invalid wav_b64"})
+                        return
+                    ok = apply_friend_voice_locally(state.cfg, aliases, "wav", wav_bytes=wb, sha256_hex=str(data.get("sha256", "")))
+                elif kind == "preset" and data.get("voice_id"):
+                    ok = apply_friend_voice_locally(state.cfg, aliases, "preset", voice_id=str(data["voice_id"]))
+                else:
+                    self._send_json(400, {"ok": False, "error": "invalid voice payload"})
+                    return
+                # Echange bidirectionnel auto : si un ami vient de se connecter et nous envoie sa voix, on lui renvoie la notre !
+                if ok and not data.get("_is_reply"):
+                    broadcast_my_voice_async(state.cfg, is_reply=True)
+                self._send_json(200, {"ok": ok})
+                return
+
+            if self.path == "/broadcast-my-voice":
+                try:
+                    fresh = load_config()
+                    state.cfg.update(fresh)
+                except Exception:
+                    pass
+                broadcast_my_voice_async(state.cfg)
+                self._send_json(200, {"ok": True})
+                return
+
+            if self.path == "/test-voice":
+                sample_txt = str(data.get("text") or "Salut ! Voici ma voix personnalisée pour notre aventure dans Skyrim.").strip()
+                prof = data.get("profile") if isinstance(data.get("profile"), dict) else (state.cfg.get("my_voice") or {})
+                pname = str(state.cfg.get("player_name") or "Moi")
+                threading.Thread(
+                    target=lambda: synthesize_custom_voice_profile(state.cfg, prof, pname, sample_txt)
+                    or play_pockettts_for_speaker_async(state.cfg, pname, sample_txt),
+                    daemon=True,
+                ).start()
+                self._send_json(200, {"ok": True})
+                return
+
             if self.path == "/mj-freecam":
                 enable = bool(data.get("enable", False))
                 speed = float(data.get("speed", 6.0))
@@ -1443,6 +1713,8 @@ def main():
     t.start()
     t2 = threading.Thread(target=overlay_watcher_loop, args=(state, stop_event), daemon=True)
     t2.start()
+    # Diffuse automatiquement notre voix custom aux amis 2s apres le demarrage
+    threading.Timer(2.0, lambda: broadcast_my_voice_async(state.cfg)).start()
 
     listen_host = str(cfg.get("listen_host", "127.0.0.1") or "127.0.0.1")
     if listen_host in ("0.0.0.0", "::") and not _auth_token(cfg):

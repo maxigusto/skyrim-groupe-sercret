@@ -382,3 +382,20 @@ Int Function ToggleGmFreeCam(Bool enableCam, Float camSpeed)
     MiscUtil.SetFreeCameraState(enableCam, camSpeed)
     Return 0
 EndFunction
+
+; Enregistre ou met a jour un VirtualNPC dedie a la voix PocketTTS custom d'un ami
+Int Function RegisterFriendVoice(String friendName, String voiceId)
+    If friendName == "" || voiceId == ""
+        Return 1
+    EndIf
+    String vKey = "sntb_voice_" + friendName
+    SkyrimNetApi.RegisterVirtualNPC(vKey, "Voix_" + friendName, voiceId, "private", "fr")
+    SkyrimNetApi.UpdateVirtualNPC(vKey, "Voix_" + friendName, voiceId, "private", "fr")
+    SkyrimNetApi.EnableVirtualNPC(vKey)
+    String vuuid = SkyrimNetApi.GetVirtualNPCUUID(vKey)
+    If vuuid != ""
+        JsonUtil.SetStringValue(STATE_JSON, "vvoice_" + friendName, vuuid)
+        JsonUtil.Save(STATE_JSON, False)
+    EndIf
+    Return 0
+EndFunction
