@@ -1264,10 +1264,10 @@ class CoopLauncherApp:
         self.ent_dice_bonus.pack(anchor="w")
 
         f_dhk = self._labeled_field(dr1, "TOUCHE EN JEU", padx=(0, 0))
-        self.var_dice_hotkey = tk.StringVar(value=str(self.cfg.get("dice_hotkey", "F9")))
+        self.var_dice_hotkey = tk.StringVar(value=str(self.cfg.get("dice_hotkey", "G") or "G"))
         hk_cmb = ttk.Combobox(
             f_dhk, textvariable=self.var_dice_hotkey, width=7, state="readonly",
-            values=["F9", "F8", "F10", "F7", "Aucune"]
+            values=["G", "H", "J", "K", "F9", "Aucune"]
         )
         hk_cmb.pack(anchor="w")
         hk_cmb.bind("<<ComboboxSelected>>", lambda _e: self._save_dice_prefs_quick())
@@ -1646,7 +1646,7 @@ class CoopLauncherApp:
         if hasattr(self, "var_dice_anim"):
             self.var_dice_anim.set(bool(self.cfg.get("show_dice_overlay", True)))
         if hasattr(self, "var_dice_hotkey"):
-            self.var_dice_hotkey.set(str(self.cfg.get("dice_hotkey", "F9") or "F9"))
+            self.var_dice_hotkey.set(str(self.cfg.get("dice_hotkey", "G") or "G"))
         my_v = self.cfg.get("my_voice") or {}
         if hasattr(self, "var_vkind"):
             k = my_v.get("kind", "none")

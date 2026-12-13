@@ -2173,7 +2173,7 @@ def _generate_dice_sfx_wav(dest_path: str, raw_roll: int, verdict: str):
         val = sum(math.sin(2.0 * math.pi * f * dt) for f in freqs)
         buf[chime_start + k] += c_amp * env * val
 
-    pcm = array.array("h", (max(-32767, min(32767, int(v * 30000.0))) for v in buf))
+    pcm = array.array("h", (max(-32767, min(32767, int(v * 13500.0))) for v in buf))
     with wave.open(dest_path, "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
@@ -2434,13 +2434,19 @@ def run_dice_overlay_window(b64_payload: str, mute_sfx: bool = False):
     root.mainloop()
 
 
-# ---------------- RACCOURCI CLAVIER EN JEU (SANS ALT+TAB) ----------------
+# ---------------- RACCOURCI CLAVIER EN JEU (TOUCHE G -> FENETRE D20) ----------------
 HOTKEY_VK_MAP = {
+    "G": 0x47,
+    "H": 0x48,
+    "J": 0x4A,
+    "K": 0x4B,
     "F7": 0x76,
     "F8": 0x77,
     "F9": 0x78,
     "F10": 0x79,
 }
+
+_DICE_DIALOG_PROC = None
 
 
 def _is_skyrim_foreground() -> bool:
@@ -2448,37 +2454,216 @@ def _is_skyrim_foreground() -> bool:
         return False
     try:
         user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
             return False
         buf = ctypes.create_unicode_buffer(256)
         user32.GetWindowTextW(hwnd, buf, 256)
         title = (buf.value or "").lower()
-        return "skyrim" in title
+        if "skyrim" in title:
+            return True
+        # Verification fiable par nom d'executable (SkyrimTogether.exe / SkyrimSE.exe meme sans titre de fenetre)
+        pid = ctypes.c_ulong(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value:
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+            if hproc:
+                try:
+                    exe_buf = ctypes.create_unicode_buffer(512)
+                    size = ctypes.c_ulong(512)
+                    if kernel32.QueryFullProcessImageNameW(hproc, 0, exe_buf, ctypes.byref(size)):
+                        exe = (exe_buf.value or "").lower()
+                        if "skyrim" in exe:
+                            return True
+                finally:
+                    kernel32.CloseHandle(hproc)
     except Exception:
-        return False
+        pass
+    return False
+
+
+def spawn_dice_dialog_async(cfg: dict, nearest_npc: str, default_skill: str, default_bonus: int):
+    """Ouvre la fenetre de jet de de JDR par-dessus Skyrim (exactement les memes champs que le lanceur)."""
+    global _DICE_DIALOG_PROC
+    if sys.platform != "win32":
+        return
+    if _DICE_DIALOG_PROC is not None and _DICE_DIALOG_PROC.poll() is None:
+        return  # deja ouverte
+    try:
+        payload = {
+            "port": int(cfg.get("listen_port", 8765)),
+            "token": _auth_token(cfg),
+            "target_npc": nearest_npc,
+            "skill": default_skill,
+            "bonus": default_bonus,
+        }
+        b64 = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        py_exe = sys.executable
+        pyw = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
+        runner = pyw if os.path.isfile(pyw) else py_exe
+        _DICE_DIALOG_PROC = subprocess.Popen(
+            [runner, os.path.abspath(__file__), "--dice-dialog", b64],
+            cwd=BASE_DIR,
+            creationflags=0x08000000,
+        )
+    except Exception as e:
+        print(f"[D20 DIALOG ERR] {e}")
+
+
+def run_dice_dialog_window(b64_payload: str):
+    """Fenetre flottante sombre & or pour lancer un jet d20 directement depuis Skyrim (Entree = lancer, Echap = fermer)."""
+    import tkinter as tk
+    from tkinter import ttk
+
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
+    info = json.loads(base64.b64decode(b64_payload.encode("ascii")).decode("utf-8"))
+    port = int(info.get("port", 8765))
+    token = str(info.get("token", "") or "")
+    default_npc = str(info.get("target_npc", "") or "Gerdur")
+    default_skill = str(info.get("skill", "") or "Persuasion")
+    default_bonus = str(info.get("bonus", 0))
+
+    BG_D = "#0f172a"
+    CARD_D = "#162033"
+    INP_D = "#0b1120"
+    BORDER_D = "#fbbf24"
+    FG_D = "#f8fafc"
+    MUTED_D = "#94a3b8"
+
+    root = tk.Tk()
+    root.title("Jet de Dés JDR (d20)")
+    root.overrideredirect(True)
+    root.configure(bg=BORDER_D)
+    root.wm_attributes("-topmost", True)
+
+    W, H = 500, 265
+    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+    root.geometry(f"{W}x{H}+{(sw - W)//2}+{(sh - H)//2 - 40}")
+
+    inner = tk.Frame(root, bg=BG_D, padx=18, pady=14)
+    inner.pack(fill="both", expand=True, padx=2, pady=2)
+
+    hdr = tk.Frame(inner, bg=BG_D)
+    hdr.pack(fill="x", pady=(0, 10))
+    tk.Label(hdr, text="🎲  JET DE DÉS JDR (d20)", bg=BG_D, fg="#fbbf24", font=("Segoe UI", 12, "bold")).pack(side="left")
+    tk.Label(hdr, text="Entrée = Lancer  •  Échap = Fermer", bg=BG_D, fg=MUTED_D, font=("Segoe UI", 8)).pack(side="right")
+
+    r1 = tk.Frame(inner, bg=BG_D)
+    r1.pack(fill="x", pady=(0, 10))
+
+    def _mk_col(parent, lbl_txt, side="left", padx=(0, 10), expand=False):
+        c = tk.Frame(parent, bg=BG_D)
+        c.pack(side=side, padx=padx, expand=expand, fill="x" if expand else "none")
+        tk.Label(c, text=lbl_txt, bg=BG_D, fg=MUTED_D, font=("Segoe UI", 8, "bold")).pack(anchor="w", pady=(0, 2))
+        return c
+
+    def _mk_entry(parent, w=16):
+        return tk.Entry(
+            parent, bg=INP_D, fg=FG_D, insertbackground=FG_D, relief="flat", bd=5,
+            highlightthickness=1, highlightbackground="#334155", highlightcolor="#3b82f6",
+            font=("Segoe UI", 10), width=w,
+        )
+
+    c_sk = _mk_col(r1, "COMPÉTENCE")
+    var_sk = tk.StringVar(value=default_skill)
+    cmb_sk = ttk.Combobox(
+        c_sk, textvariable=var_sk, width=13, state="readonly",
+        values=["Persuasion", "Intimidation", "Mensonge", "Charme", "Perception", "Discrétion"],
+    )
+    cmb_sk.pack(anchor="w")
+
+    c_npc = _mk_col(r1, "PNJ CIBLE", expand=True)
+    ent_npc = _mk_entry(c_npc, 16)
+    ent_npc.insert(0, default_npc)
+    ent_npc.pack(fill="x")
+
+    c_bon = _mk_col(r1, "BONUS", padx=(0, 0))
+    ent_bon = _mk_entry(c_bon, 5)
+    ent_bon.insert(0, default_bonus)
+    ent_bon.pack(anchor="w")
+
+    r2 = tk.Frame(inner, bg=BG_D)
+    r2.pack(fill="x", pady=(0, 12))
+    c_int = _mk_col(r2, "INTENTION RP (CE QUE TU TENTES D'OBTENIR)", padx=(0, 0), expand=True)
+    ent_int = _mk_entry(c_int, 40)
+    ent_int.pack(fill="x")
+
+    r3 = tk.Frame(inner, bg=BG_D)
+    r3.pack(fill="x")
+    var_react = tk.BooleanVar(value=True)
+    tk.Checkbutton(
+        r3, text="Faire réagir le PNJ au jet", variable=var_react,
+        bg=BG_D, fg=FG_D, selectcolor=INP_D, activebackground=BG_D, font=("Segoe UI", 9),
+    ).pack(side="left")
+
+    def _submit(_ev=None):
+        npc_val = ent_npc.get().strip()
+        sk_val = var_sk.get().strip() or "Persuasion"
+        int_val = ent_int.get().strip()
+        try:
+            bon_val = int(ent_bon.get().strip().replace("+", "") or "0")
+        except ValueError:
+            bon_val = 0
+        react_val = bool(var_react.get())
+        root.destroy()
+
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["X-Coop-Token"] = token
+        body = json.dumps({
+            "target_npc": npc_val,
+            "skill": sk_val,
+            "bonus": bon_val,
+            "intent": int_val,
+            "trigger_npc": react_val,
+        }).encode("utf-8")
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/jdr-roll", data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                r.read()
+        except Exception:
+            pass
+
+    tk.Button(
+        r3, text="🎲  Lancer d20", command=_submit, bg="#7c3aed", fg="#ffffff",
+        relief="flat", font=("Segoe UI", 10, "bold"), padx=14, pady=6, cursor="hand2",
+    ).pack(side="right")
+    tk.Button(
+        r3, text="Annuler", command=root.destroy, bg=CARD_D, fg=MUTED_D,
+        relief="flat", font=("Segoe UI", 9), padx=10, pady=6, cursor="hand2",
+    ).pack(side="right", padx=(0, 8))
+
+    root.bind("<Return>", _submit)
+    root.bind("<Escape>", lambda _e: root.destroy())
+    root.after(40, lambda: (root.focus_force(), ent_int.focus_set()))
+    root.mainloop()
 
 
 def hotkey_watcher_loop(state: CoopState, stop_event: threading.Event):
-    """Permet de lancer un jet de d20 directement depuis Skyrim (ex: touche F9) sur le PNJ en face de soi."""
+    """Ouvre la fenetre de jet de d20 directement depuis Skyrim (touche G par defaut)."""
     if sys.platform != "win32":
         return
     user32 = ctypes.windll.user32
     was_down = False
-    last_roll_ts = 0.0
+    last_trigger_ts = 0.0
     while not stop_event.is_set():
         try:
-            hk_name = str(state.cfg.get("dice_hotkey", "F9") or "F9").strip().upper()
+            hk_name = str(state.cfg.get("dice_hotkey", "G") or "G").strip().upper()
             vk = HOTKEY_VK_MAP.get(hk_name)
             if not vk:
                 was_down = False
                 time.sleep(0.25)
                 continue
             is_down = bool(user32.GetAsyncKeyState(vk) & 0x8000)
-            if is_down and not was_down and (time.time() - last_roll_ts > 2.0):
+            if is_down and not was_down and (time.time() - last_trigger_ts > 0.8):
                 if _is_skyrim_foreground():
-                    last_roll_ts = time.time()
-                    # Trouve automatiquement le PNJ le plus proche devant le joueur
+                    last_trigger_ts = time.time()
                     nearest_npc = ""
                     try:
                         chars = fetch_skyrimnet_nearby_characters(state.cfg.get("skyrimnet_url", ""), timeout=1.2)
@@ -2494,33 +2679,12 @@ def hotkey_watcher_loop(state: CoopState, stop_event: threading.Event):
                         pass
                     skill = str(state.cfg.get("dice_hotkey_skill", "Persuasion") or "Persuasion")
                     bonus = int(state.cfg.get("dice_hotkey_bonus", 0) or 0)
-                    print(f"[HOTKEY {hk_name}] Jet de d20 declenche en jeu ({skill} -> {nearest_npc or 'Groupe'})")
-                    _dispatch_relay_event_locally_direct_roll(state.cfg, nearest_npc, skill, bonus)
+                    print(f"[HOTKEY {hk_name}] Ouverture fenetre d20 en jeu (cible={nearest_npc or 'aucune'})")
+                    spawn_dice_dialog_async(state.cfg, nearest_npc, skill, bonus)
             was_down = is_down
         except Exception:
             pass
-        time.sleep(0.06)
-
-
-def _dispatch_relay_event_locally_direct_roll(cfg, target_npc: str, skill: str, bonus: int):
-    port = int(cfg.get("listen_port", 8765))
-    headers = {"Content-Type": "application/json"}
-    tok = _auth_token(cfg)
-    if tok:
-        headers["X-Coop-Token"] = tok
-    body = json.dumps({
-        "target_npc": target_npc,
-        "skill": skill,
-        "bonus": bonus,
-        "intent": "",
-        "trigger_npc": True,
-    }).encode("utf-8")
-    req = urllib.request.Request(f"http://127.0.0.1:{port}/jdr-roll", data=body, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=5) as r:
-            r.read()
-    except Exception as e:
-        print(f"[HOTKEY ROLL ERR] {e}")
+        time.sleep(0.05)
 
 
 def main():
@@ -2563,5 +2727,8 @@ def main():
 if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "--dice-overlay":
         run_dice_overlay_window(sys.argv[2], mute_sfx=("--mute" in sys.argv[3:]))
+        sys.exit(0)
+    if len(sys.argv) >= 3 and sys.argv[1] == "--dice-dialog":
+        run_dice_dialog_window(sys.argv[2])
         sys.exit(0)
     main()
