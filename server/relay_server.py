@@ -298,10 +298,13 @@ class RelayHandler(http.server.BaseHTTPRequestHandler):
 
 
 def main():
-    host = os.environ.get("HOST", "0.0.0.0")
-    port = int(os.environ.get("PORT", "8770"))
-    server = http.server.ThreadingHTTPServer((host, port), RelayHandler)
-    print(f"[SKYRIMNET COOP RELAY V2] Serveur Salon JDR actif sur http://{host}:{port}")
+    import argparse
+    parser = argparse.ArgumentParser(description="SkyrimNet Together Bridge V2 Relay Server")
+    parser.add_argument("--host", default=os.environ.get("HOST", "0.0.0.0"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8770")))
+    args = parser.parse_args()
+    server = http.server.ThreadingHTTPServer((args.host, args.port), RelayHandler)
+    print(f"[SKYRIMNET COOP RELAY V2] Serveur Salon JDR actif sur http://{args.host}:{args.port}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
