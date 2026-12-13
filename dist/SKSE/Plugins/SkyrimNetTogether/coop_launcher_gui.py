@@ -719,6 +719,8 @@ class CoopLauncherApp:
         peers = [p for p in peers if p]
 
         base_ov = self.ent_overwrite.get().strip().rstrip("\\/")
+        if base_ov and os.path.isdir(os.path.join(base_ov, "overwrite")) and not base_ov.lower().endswith("overwrite"):
+            base_ov = os.path.join(base_ov, "overwrite")
         if base_ov.lower().endswith("\\skse\\plugins\\skyrimnet"):
             sn_ov = base_ov
             su_ov = re.sub(r"\\SkyrimNet$", r"\\StorageUtilData", base_ov, flags=re.IGNORECASE)
@@ -769,17 +771,21 @@ class CoopLauncherApp:
             messagebox.showinfo("Sauvegardé", "Configuration enregistrée avec succès !")
 
     def open_firewall(self):
+        import base64
         port = int(self.cfg.get("listen_port", 8765))
-        cmd = (
-            f'netsh advfirewall firewall add rule name="SkyrimNet Together Bridge ({port})" '
-            f'dir=in action=allow protocol=TCP localport={port}'
+        rule_name = f"SkyrimNet_Together_Bridge_{port}"
+        ps_script = (
+            f"Remove-NetFirewallRule -DisplayName '{rule_name}' -ErrorAction SilentlyContinue; "
+            f"New-NetFirewallRule -DisplayName '{rule_name}' -Direction Inbound -Protocol TCP -LocalPort {port} -Action Allow -Profile Any | Out-Null; "
+            f"Write-Host 'OK: Port TCP {port} ouvert dans le Pare-feu Windows.'"
         )
+        enc = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
         try:
             subprocess.Popen(
-                ["powershell", "-NoProfile", "-Command", f'Start-Process cmd -ArgumentList \'/c {cmd}\' -Verb RunAs'],
+                ["powershell", "-NoProfile", "-Command", f"Start-Process powershell -ArgumentList '-NoProfile -EncodedCommand {enc}' -Verb RunAs"],
                 creationflags=0x08000000,
             )
-            self._log(f"Demande d'ouverture du port TCP {port} envoyée à Windows (valide la fenêtre UAC).")
+            self._log(f"Ouverture du port TCP {port} dans le Pare-feu Windows demandée (valide la fenêtre UAC).")
         except Exception as e:
             messagebox.showerror("Erreur Pare-feu", str(e))
 

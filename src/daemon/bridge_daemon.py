@@ -622,10 +622,12 @@ def is_actor_near(cfg, actor_name, max_dist_m):
         return True
 
     # 1) L'avatar de l'ami est-il dans notre cellule ? (etat ecrit nativement par SNTB_Controller)
+    # Important : ne bloque QUE si le fichier JSON existe et contient reellement "int": {"remote_count": 0}
     try:
-        remote_count = int(read_live_papyrus_state(cfg).get("int", {}).get("remote_count", 0) or 0)
-        if remote_count == 0:
-            return False
+        pstate = read_live_papyrus_state(cfg)
+        if isinstance(pstate, dict) and isinstance(pstate.get("int"), dict) and "remote_count" in pstate["int"]:
+            if int(pstate["int"]["remote_count"] or 0) == 0:
+                return False
     except Exception:
         pass
 
