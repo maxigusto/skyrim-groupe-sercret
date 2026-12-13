@@ -2439,6 +2439,7 @@ def run_dice_overlay_window(b64_payload: str, mute_sfx: bool = False):
 # ---------------- RACCOURCI CLAVIER EN JEU (TOUCHE G -> FENETRE D20) ----------------
 HOTKEY_VK_MAP = {
     "G": 0x47,
+    "ALT+G": 0x47,
     "H": 0x48,
     "J": 0x4A,
     "K": 0x4B,
@@ -2449,9 +2450,12 @@ HOTKEY_VK_MAP = {
 }
 
 _DICE_DIALOG_PROC = None
+_SKYRIM_EXES = {"skyrimtogether.exe", "skyrimse.exe", "skyrimvr.exe", "tesv.exe"}
 
 
 def _is_skyrim_foreground() -> bool:
+    """Verifie par le nom exact de l'executable (SkyrimTogether.exe / SkyrimSE.exe) que le jeu
+    est bien au premier plan (evite les faux positifs sur un dossier Explorer 'mod skyrim' ou MO2)."""
     if sys.platform != "win32":
         return False
     try:
@@ -2460,12 +2464,6 @@ def _is_skyrim_foreground() -> bool:
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
             return False
-        buf = ctypes.create_unicode_buffer(256)
-        user32.GetWindowTextW(hwnd, buf, 256)
-        title = (buf.value or "").lower()
-        if "skyrim" in title:
-            return True
-        # Verification fiable par nom d'executable (SkyrimTogether.exe / SkyrimSE.exe meme sans titre de fenetre)
         pid = ctypes.c_ulong(0)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         if pid.value:
@@ -2476,9 +2474,8 @@ def _is_skyrim_foreground() -> bool:
                     exe_buf = ctypes.create_unicode_buffer(512)
                     size = ctypes.c_ulong(512)
                     if kernel32.QueryFullProcessImageNameW(hproc, 0, exe_buf, ctypes.byref(size)):
-                        exe = (exe_buf.value or "").lower()
-                        if "skyrim" in exe:
-                            return True
+                        exe_name = os.path.basename(exe_buf.value or "").lower()
+                        return exe_name in _SKYRIM_EXES
                 finally:
                     kernel32.CloseHandle(hproc)
     except Exception:
@@ -2696,6 +2693,11 @@ def hotkey_watcher_loop(state: CoopState, stop_event: threading.Event):
     if sys.platform != "win32":
         return
     user32 = ctypes.windll.user32
+    try:
+        if not ctypes.windll.shell32.IsUserAnAdmin():
+            print("[HOTKEY WARN] Le demon ne tourne PAS en Administrateur : si Skyrim Together tourne en Admin, Windows (UIPI) bloquera la touche G et l'overlay par-dessus le jeu !")
+    except Exception:
+        pass
     was_down = False
     last_trigger_ts = 0.0
     while not stop_event.is_set():
@@ -2706,7 +2708,10 @@ def hotkey_watcher_loop(state: CoopState, stop_event: threading.Event):
                 was_down = False
                 time.sleep(0.25)
                 continue
-            is_down = bool(user32.GetAsyncKeyState(vk) & 0x8000)
+            need_alt = hk_name.startswith("ALT+")
+            key_down = bool(user32.GetAsyncKeyState(vk) & 0x8000)
+            alt_down = bool(user32.GetAsyncKeyState(0x12) & 0x8000)
+            is_down = (key_down and alt_down) if need_alt else (key_down and not alt_down)
             if is_down and not was_down and (time.time() - last_trigger_ts > 0.8):
                 if _is_skyrim_foreground():
                     last_trigger_ts = time.time()

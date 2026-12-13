@@ -1267,7 +1267,7 @@ class CoopLauncherApp:
         self.var_dice_hotkey = tk.StringVar(value=str(self.cfg.get("dice_hotkey", "G") or "G"))
         hk_cmb = ttk.Combobox(
             f_dhk, textvariable=self.var_dice_hotkey, width=7, state="readonly",
-            values=["G", "H", "J", "K", "F9", "Aucune"]
+            values=["G", "Alt+G", "H", "J", "K", "F9", "Aucune"]
         )
         hk_cmb.pack(anchor="w")
         hk_cmb.bind("<<ComboboxSelected>>", lambda _e: self._save_dice_prefs_quick())
@@ -2329,7 +2329,33 @@ class CoopLauncherApp:
         self.root.destroy()
 
 
+def _ensure_admin_for_skyrim_uipi():
+    """Skyrim Together / MO2 tourne en Administrateur : sous Windows (UIPI), un processus non-Admin
+    a interdiction absolue de lire une touche clavier (GetAsyncKeyState=0) ou d'afficher un overlay
+    TOPMOST par-dessus un jeu Admin. On relance donc automatiquement le lanceur en Admin."""
+    if sys.platform != "win32" or "--no-elevate" in sys.argv or "--elevated" in sys.argv:
+        return
+    try:
+        if ctypes.windll.shell32.IsUserAnAdmin():
+            return
+        py_exe = sys.executable
+        pyw = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
+        runner = pyw if os.path.isfile(pyw) else py_exe
+        params = f'"{os.path.abspath(__file__)}" --elevated'
+        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", runner, params, BASE_DIR, 1)
+        if int(rc) > 32:
+            sys.exit(0)
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
+    _ensure_admin_for_skyrim_uipi()
     root = tk.Tk()
     app = CoopLauncherApp(root)
+    try:
+        if sys.platform == "win32" and not ctypes.windll.shell32.IsUserAnAdmin():
+            app._log("⚠ Lanceur ouvert SANS droits Administrateur : si Skyrim Together tourne en Admin, Windows bloquera la touche G et le dé 3D en jeu.")
+    except Exception:
+        pass
     root.mainloop()
