@@ -19,6 +19,7 @@ import os
 import random
 import re
 import sqlite3
+import sys
 import threading
 import time
 import urllib.request
@@ -38,6 +39,41 @@ def load_config():
     # utf-8-sig : tolere un BOM UTF-8 (Notepad / PowerShell 5) sans planter au demarrage
     with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
         return json.load(f)
+
+
+def _setup_file_logging():
+    """Le lanceur demarre le demon avec pythonw.exe : stdout/stderr partent dans le vide.
+    On duplique donc toute la sortie dans bridge_daemon.log (a cote du config.json)."""
+    try:
+        log_fp = os.path.join(BASE_DIR, "bridge_daemon.log")
+        fh = open(log_fp, "a", encoding="utf-8", buffering=1)
+        fh.write(f"\n===== Demarrage {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
+
+        class _Tee:
+            def write(self, s):
+                try:
+                    if sys.__stdout__:
+                        sys.__stdout__.write(s)
+                except Exception:
+                    pass
+                try:
+                    fh.write(s)
+                except Exception:
+                    pass
+
+            def flush(self):
+                for target in (sys.__stdout__, fh):
+                    try:
+                        if target:
+                            target.flush()
+                    except Exception:
+                        pass
+
+        sys.stdout = _Tee()
+        sys.stderr = _Tee()
+        return fh
+    except Exception:
+        return None
 
 
 def get_hear_distance_m(cfg):
@@ -815,49 +851,107 @@ def run_mj_ai_order(state: CoopState, order_text: str, no_spoiler: bool = True, 
     }
 
 
+def resolve_actor_uuid_for_tts(cfg, speaker_name: str):
+    """
+    Resout l'actorUUID exact d'un PNJ (ex: Gerdur, Sven, Frodnar, Narrator) pour PocketTTS 1.4.2 / 1.3.1.
+    1) /characters?api=list (source officielle SkyrimNet 1.4.2 avec uuid/actorUUID)
+    2) fetch_skyrimnet_nearby_characters (/config?api=nearby-characters ou /test?api=nearby-characters)
+    3) Table SQLite uuid_mappings (converti en hex 64-bit majuscule, marche pour tous les PNJ rencontres)
+    """
+    target = str(speaker_name or "").strip().lower()
+    if not target:
+        return None
+    sn_url = cfg["skyrimnet_url"].rstrip("/")
+
+    # 1) /characters?api=list (SkyrimNet 1.4.2)
+    try:
+        req = urllib.request.Request(f"{sn_url}/characters?api=list")
+        with urllib.request.urlopen(req, timeout=2.0) as r:
+            parsed = json.loads(r.read().decode("utf-8", errors="ignore"))
+        items = parsed if isinstance(parsed, list) else (parsed.get("characters") or parsed.get("actors") or [])
+        for c in items:
+            cname = str(c.get("name") or c.get("displayName") or "").strip().lower()
+            if cname == target:
+                u = c.get("actorUUID") or c.get("uuid") or c.get("actor_uuid")
+                if u is not None and str(u).strip():
+                    return str(u).strip()
+    except Exception:
+        pass
+
+    # 2) nearby-characters
+    try:
+        for c in fetch_skyrimnet_nearby_characters(sn_url, timeout=1.5):
+            cname = str(c.get("name") or c.get("displayName") or "").strip().lower()
+            if cname == target:
+                u = c.get("actorUUID") or c.get("uuid") or c.get("actor_uuid")
+                if u is not None and str(u).strip():
+                    return str(u).strip()
+    except Exception:
+        pass
+
+    # 3) SQLite uuid_mappings (fiable a 100% pour Gerdur, Sven, Frodnar, etc.)
+    try:
+        db = find_latest_db(cfg)
+        if db:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            row = con.execute(
+                "SELECT uuid FROM uuid_mappings WHERE LOWER(actor_name) = ? ORDER BY updated_at DESC LIMIT 1",
+                (target,),
+            ).fetchone()
+            con.close()
+            if row and row[0] is not None:
+                val = row[0]
+                if isinstance(val, int):
+                    return f"{val & 0xFFFFFFFFFFFFFFFF:X}"
+                s = str(val).strip()
+                if s.isdigit():
+                    return f"{int(s) & 0xFFFFFFFFFFFFFFFF:X}"
+                return s
+    except Exception:
+        pass
+    return None
+
+
 def play_pockettts_for_speaker_async(cfg, speaker_name, text):
     if not text:
         return
     def _run():
         try:
             sn_url = cfg["skyrimnet_url"].rstrip("/")
-            char_uuid = None
-            try:
-                chars = fetch_skyrimnet_nearby_characters(sn_url, timeout=2.5)
-                target = str(speaker_name or "").strip().lower()
-                for c in chars:
-                    if str(c.get("name", "")).strip().lower() == target:
-                        char_uuid = c.get("actorUUID") or c.get("uuid")
-                        break
-            except Exception:
-                pass
+            char_uuid = resolve_actor_uuid_for_tts(cfg, speaker_name)
+            print(f"[POCKETTTS] '{speaker_name}' -> actorUUID={char_uuid or 'NON_TROUVE(Player)'}")
 
-            payload = {"text": str(text).strip()}
-            if char_uuid:
-                # SkyrimNet 1.4.2 utilise actorUUID ; 1.3.1 utilisait character_uuid
-                payload["actorUUID"] = char_uuid
-                payload["character_uuid"] = char_uuid
+            uuid_variants = [char_uuid] if char_uuid else [None]
+            if char_uuid and not str(char_uuid).lower().startswith("0x"):
+                uuid_variants.append("0x" + str(char_uuid))
 
-            data = json.dumps(payload).encode("utf-8")
             audio_id = None
             is_v142 = False
             # 1) Essai endpoint SkyrimNet 1.4.2 (/config?api=test-tts) puis fallback 1.3.1 (/test?api=tts)
-            for tts_ep, v142_flag in (("/config?api=test-tts", True), ("/test?api=tts", False)):
-                try:
-                    req2 = urllib.request.Request(
-                        f"{sn_url}{tts_ep}",
-                        data=data,
-                        headers={"Content-Type": "application/json"},
-                        method="POST",
-                    )
-                    with urllib.request.urlopen(req2, timeout=10) as resp2:
-                        res = json.loads(resp2.read().decode("utf-8", errors="ignore"))
-                    if res.get("audio_id"):
-                        audio_id = res["audio_id"]
-                        is_v142 = v142_flag
-                        break
-                except Exception:
-                    continue
+            for uv in uuid_variants:
+                payload = {"text": str(text).strip()}
+                if uv:
+                    payload["actorUUID"] = uv
+                    payload["character_uuid"] = uv
+                data = json.dumps(payload).encode("utf-8")
+                for tts_ep, v142_flag in (("/config?api=test-tts", True), ("/test?api=tts", False)):
+                    try:
+                        req2 = urllib.request.Request(
+                            f"{sn_url}{tts_ep}",
+                            data=data,
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(req2, timeout=10) as resp2:
+                            res = json.loads(resp2.read().decode("utf-8", errors="ignore"))
+                        if res.get("audio_id"):
+                            audio_id = res["audio_id"]
+                            is_v142 = v142_flag
+                            break
+                    except Exception:
+                        continue
+                if audio_id:
+                    break
 
             if not audio_id:
                 return
@@ -1089,6 +1183,7 @@ def make_handler(state: CoopState):
                 return
             # Controle du token partage (actif seulement si 'auth_token' est configure)
             if not self._authorized():
+                print(f"[AUTH 401] Requete {self.path} depuis {self.client_address[0]} REJETEE (X-Coop-Token manquant ou different de config.json) !")
                 self._send_json(401, {"error": "unauthorized", "hint": "header X-Coop-Token requis"})
                 return
 
@@ -1338,6 +1433,7 @@ def make_handler(state: CoopState):
 
 
 def main():
+    _setup_file_logging()
     cfg = load_config()
     state = CoopState(cfg)
     stop_event = threading.Event()

@@ -719,11 +719,24 @@ class CoopLauncherApp:
         peers = [p for p in peers if p]
 
         base_ov = self.ent_overwrite.get().strip().rstrip("\\/")
+        if base_ov and os.path.isdir(os.path.join(base_ov, "overwrite")) and not base_ov.lower().endswith("overwrite"):
+            base_ov = os.path.join(base_ov, "overwrite")
         if base_ov.lower().endswith("\\skse\\plugins\\skyrimnet"):
             sn_ov = base_ov
             su_ov = re.sub(r"\\SkyrimNet$", r"\\StorageUtilData", base_ov, flags=re.IGNORECASE)
         elif base_ov:
-            sn_ov = os.path.join(base_ov, "SKSE", "Plugins", "SkyrimNet")
+            # L'utilisateur choisit souvent la racine MO2 au lieu du dossier "overwrite".
+            # On detecte automatiquement : si <base>\SKSE\Plugins\SkyrimNet n'existe pas mais
+            # <base>\overwrite\SKSE\Plugins\SkyrimNet existe, on ajoute "overwrite".
+            cand = os.path.join(base_ov, "SKSE", "Plugins", "SkyrimNet")
+            if not os.path.isdir(cand):
+                alt_base = os.path.join(base_ov, "overwrite")
+                alt = os.path.join(alt_base, "SKSE", "Plugins", "SkyrimNet")
+                if os.path.isdir(alt):
+                    self._log("Dossier 'overwrite' detecte automatiquement : " + alt_base)
+                    base_ov = alt_base
+                    cand = alt
+            sn_ov = cand
             su_ov = os.path.join(base_ov, "SKSE", "Plugins", "StorageUtilData")
         else:
             sn_ov = self.cfg.get("skyrimnet_overwrite_dir", "")
