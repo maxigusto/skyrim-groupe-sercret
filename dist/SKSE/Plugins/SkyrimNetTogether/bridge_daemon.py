@@ -16,6 +16,7 @@ import hmac
 import http.server
 import json
 import os
+import queue
 import random
 import re
 import sqlite3
@@ -254,13 +255,52 @@ def send_via_relay(cfg, endpoint: str, payload: dict) -> bool:
         "endpoint": endpoint,
         "payload": payload,
     }).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers=_relay_headers(cfg), method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=8) as r:
-            return r.status == 200
-    except Exception as e:
-        RELAY_STATUS["last_error"] = str(e)
-        return False
+    for attempt in range(2):
+        req = urllib.request.Request(url, data=body, headers=_relay_headers(cfg), method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=12) as r:
+                if r.status == 200:
+                    return True
+        except Exception as e:
+            RELAY_STATUS["last_error"] = str(e)
+            if attempt == 0:
+                time.sleep(0.4)
+    return False
+
+
+def seed_local_overlays_to_relay_async(cfg, existing_rel_paths: set):
+    """Si l'Hote rejoint un salon vide ou reveille de veille Render, republie automatiquement
+    toutes les bios/quetes dynamiques locales (overlay/prompts/) manquantes sur le serveur."""
+    if str(cfg.get("role", "host")).strip().lower() != "host":
+        return
+
+    def _seed():
+        ov_prompts = os.path.join(str(cfg.get("skyrimnet_overwrite_dir", "")), "overlay", "prompts")
+        if not os.path.isdir(ov_prompts):
+            return
+        seeded = 0
+        for root, _, files in os.walk(ov_prompts):
+            for fn in files:
+                if not fn.lower().endswith((".prompt", ".yaml", ".json", ".txt")):
+                    continue
+                fp = os.path.join(root, fn)
+                rel = os.path.relpath(fp, ov_prompts).replace("\\", "/")
+                if rel in existing_rel_paths:
+                    continue
+                try:
+                    with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                        txt = f.read()
+                    if len(txt) > 250_000:
+                        continue
+                    h = hashlib.sha256(txt.encode("utf-8")).hexdigest()
+                    if send_via_relay(cfg, "/sync-overlay", {"rel_path": rel, "content": txt, "sha256": h}):
+                        seeded += 1
+                except Exception:
+                    pass
+        if seeded:
+            print(f"[RELAY V2] Hote : {seeded} fichier(s) bio/quete MJ republie(s) dans le salon.")
+
+    threading.Thread(target=_seed, daemon=True).start()
 
 
 def _dispatch_relay_event_locally(cfg, endpoint: str, payload: dict):
@@ -293,8 +333,9 @@ def relay_poll_loop(state: CoopState, stop_event: threading.Event):
     RELAY_STATUS["mode"] = "relay"
     RELAY_STATUS["room"] = str(cfg.get("relay_room", "")).strip().lower()
     since_seq = 0
+    known_server_id = ""
     caught_up = False
-    print(f"[RELAY V2] Connexion au salon '{RELAY_STATUS['room']}' sur {base}...")
+    print(f"[RELAY V2] Connexion au salon '{RELAY_STATUS['room']}' sur {base} (reveil auto supporte jusqu'a 45s)...")
 
     while not stop_event.is_set():
         try:
@@ -302,30 +343,51 @@ def relay_poll_loop(state: CoopState, stop_event: threading.Event):
             if not caught_up:
                 cu_url = f"{base}/room/{room}/catchup?client_id={RELAY_CLIENT_ID}&player={player_q}"
                 req = urllib.request.Request(cu_url, headers=headers)
-                with urllib.request.urlopen(req, timeout=10) as r:
+                # 45s : absorbe sans erreur le cold-start gratuit Render.com (~30s apres inactivite)
+                with urllib.request.urlopen(req, timeout=45) as r:
                     cu = json.loads(r.read().decode("utf-8", errors="ignore"))
                 since_seq = int(cu.get("seq", 0) or 0)
+                known_server_id = str(cu.get("server_id", "") or "")
                 RELAY_STATUS["connected"] = True
+                RELAY_STATUS["server_id"] = known_server_id
                 RELAY_STATUS["online_members"] = cu.get("online_members", [])
                 RELAY_STATUS["last_error"] = ""
-                print(f"[RELAY V2] Connecte au salon '{RELAY_STATUS['room']}' (seq={since_seq}, {len(cu.get('voices',[]))} voix, {len(cu.get('overlays',[]))} bios, {len(cu.get('world_lore',[]))} lore)")
+                overlays_list = cu.get("overlays") or []
+                print(f"[RELAY V2] Connecte au salon '{RELAY_STATUS['room']}' (seq={since_seq}, srv={known_server_id or 'v2'}, {len(cu.get('voices',[]))} voix, {len(overlays_list)} bios, {len(cu.get('world_lore',[]))} lore)")
                 for v in cu.get("voices") or []:
                     _dispatch_relay_event_locally(cfg, "/sync-voice", v)
-                for ov in cu.get("overlays") or []:
+                existing_ov_rels = set()
+                for ov in overlays_list:
+                    if isinstance(ov, dict) and ov.get("rel_path"):
+                        existing_ov_rels.add(str(ov["rel_path"]).replace("\\", "/"))
                     _dispatch_relay_event_locally(cfg, "/sync-overlay", ov)
                 for lore in cu.get("world_lore") or []:
                     _dispatch_relay_event_locally(cfg, "/world-lore", {"content": lore})
                 caught_up = True
                 broadcast_my_voice_async(cfg)
+                seed_local_overlays_to_relay_async(cfg, existing_ov_rels)
 
             ev_url = f"{base}/room/{room}/events?since={since_seq}&client_id={RELAY_CLIENT_ID}&player={player_q}&timeout=25"
             req2 = urllib.request.Request(ev_url, headers=headers)
             with urllib.request.urlopen(req2, timeout=35) as r2:
                 res = json.loads(r2.read().decode("utf-8", errors="ignore"))
+            srv_id = str(res.get("server_id", "") or "")
+            srv_seq = int(res.get("seq", since_seq) or 0)
+            # Auto-guerison : si le serveur relais a redemarre (nouveau server_id ou seq reparti a zero)
+            if (srv_id and known_server_id and srv_id != known_server_id) or (srv_seq < since_seq):
+                print(f"[RELAY V2] Redemarrage du serveur detecte (srv {known_server_id}->{srv_id}, seq {since_seq}->{srv_seq}) : resynchronisation transparente...")
+                caught_up = False
+                since_seq = 0
+                known_server_id = srv_id
+                continue
+
+            if srv_id:
+                known_server_id = srv_id
+                RELAY_STATUS["server_id"] = srv_id
             RELAY_STATUS["connected"] = True
             RELAY_STATUS["online_members"] = res.get("online_members", [])
             RELAY_STATUS["last_error"] = ""
-            since_seq = max(since_seq, int(res.get("seq", since_seq) or since_seq))
+            since_seq = max(since_seq, srv_seq)
             for ev in res.get("events") or []:
                 ep = ev.get("endpoint")
                 pl = ev.get("payload")
@@ -334,8 +396,8 @@ def relay_poll_loop(state: CoopState, stop_event: threading.Event):
         except Exception as e:
             RELAY_STATUS["connected"] = False
             RELAY_STATUS["last_error"] = str(e)
-            print(f"[RELAY V2] Reconnexion dans 3s ({e})")
-            time.sleep(3.0)
+            print(f"[RELAY V2] Reconnexion auto dans 2s ({e})")
+            time.sleep(2.0)
 
 
 def send_to_peer(cfg, endpoint, payload):
@@ -414,18 +476,41 @@ def find_latest_tts_wav(cfg, since_ts):
     return best
 
 
-def play_wav_bytes_async(wav_bytes):
-    if not winsound or not wav_bytes:
-        return
-    def _play():
-        tmp = os.path.join(BASE_DIR, "_remote_tts.wav")
+AUDIO_QUEUE: "queue.Queue[bytes]" = queue.Queue(maxsize=25)
+_AUDIO_WORKER_LOCK = threading.Lock()
+_AUDIO_WORKER_STARTED = False
+
+
+def _audio_worker_loop():
+    slot = 0
+    while True:
+        wav_bytes = AUDIO_QUEUE.get()
         try:
+            slot = (slot + 1) % 4
+            tmp = os.path.join(BASE_DIR, f"_remote_tts_{slot}.wav")
             with open(tmp, "wb") as f:
                 f.write(wav_bytes)
             winsound.PlaySound(tmp, winsound.SND_FILENAME)
         except Exception as e:
             print(f"[AUDIO] Erreur lecture TTS distant: {e}")
-    threading.Thread(target=_play, daemon=True).start()
+        finally:
+            AUDIO_QUEUE.task_done()
+
+
+def play_wav_bytes_async(wav_bytes):
+    """File d'attente audio FIFO : les repliques de l'ami puis du PNJ s'enchainent fluidement
+    sans jamais se couper la parole ni provoquer de conflit de fichier verrouille sous Windows."""
+    global _AUDIO_WORKER_STARTED
+    if not winsound or not wav_bytes:
+        return
+    with _AUDIO_WORKER_LOCK:
+        if not _AUDIO_WORKER_STARTED:
+            threading.Thread(target=_audio_worker_loop, daemon=True).start()
+            _AUDIO_WORKER_STARTED = True
+    try:
+        AUDIO_QUEUE.put_nowait(wav_bytes)
+    except queue.Full:
+        pass
 
 
 def db_watcher_loop(state: CoopState, stop_event: threading.Event):
@@ -1829,6 +1914,17 @@ def main():
     cfg = load_config()
     state = CoopState(cfg)
     stop_event = threading.Event()
+
+    listen_host = str(cfg.get("listen_host", "127.0.0.1") or "127.0.0.1")
+    if listen_host in ("0.0.0.0", "::") and not _auth_token(cfg):
+        print("[SECURITE] Ecoute sur toutes les interfaces SANS auth_token : le port 8765 est ouvert a tous")
+        print("          -> definis 'auth_token' dans config.json (identique sur tous les PC) ou 'listen_host' = 127.0.0.1")
+    # Lie le socket HTTP local AVANT de lancer les threads relais/watchers pour eviter toute course au demarrage
+    server = http.server.ThreadingHTTPServer(
+        (listen_host, int(cfg.get("listen_port", 8765))),
+        make_handler(state),
+    )
+
     t = threading.Thread(target=db_watcher_loop, args=(state, stop_event), daemon=True)
     t.start()
     t2 = threading.Thread(target=overlay_watcher_loop, args=(state, stop_event), daemon=True)
@@ -1840,14 +1936,6 @@ def main():
         # En P2P, diffuse automatiquement notre voix custom aux amis 2s apres le demarrage
         threading.Timer(2.0, lambda: broadcast_my_voice_async(state.cfg)).start()
 
-    listen_host = str(cfg.get("listen_host", "127.0.0.1") or "127.0.0.1")
-    if listen_host in ("0.0.0.0", "::") and not _auth_token(cfg):
-        print("[SECURITE] Ecoute sur toutes les interfaces SANS auth_token : le port 8765 est ouvert a tous")
-        print("          -> definis 'auth_token' dans config.json (identique sur tous les PC) ou 'listen_host' = 127.0.0.1")
-    server = http.server.ThreadingHTTPServer(
-        (listen_host, int(cfg.get("listen_port", 8765))),
-        make_handler(state),
-    )
     print(f"[READY] SkyrimNet Together Bridge actif sur http://127.0.0.1:{cfg.get('listen_port', 8765)}")
     try:
         server.serve_forever()

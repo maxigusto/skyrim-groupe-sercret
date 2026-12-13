@@ -148,6 +148,26 @@ class CoopLauncherApp:
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         threading.Thread(target=self._poll_status_loop, daemon=True).start()
+        self._prewarm_relay_async()
+
+    def _prewarm_relay_async(self):
+        """Reveille silencieusement le serveur V2 (ex: Render.com gratuit en veille) des l'ouverture
+        du lanceur, pour qu'il soit deja chaud (< 20 ms) avant meme le lancement de Skyrim."""
+        if str(self.cfg.get("transport_mode", "p2p")) != "relay":
+            return
+        rurl = str(self.cfg.get("relay_url", "")).strip().rstrip("/")
+        if not rurl:
+            return
+
+        def _wake():
+            try:
+                req = urllib.request.Request(f"{rurl}/health")
+                with urllib.request.urlopen(req, timeout=45.0) as r:
+                    r.read()
+            except Exception:
+                pass
+
+        threading.Thread(target=_wake, daemon=True).start()
 
     def _setup_styles(self):
         style = ttk.Style()
@@ -1011,9 +1031,10 @@ class CoopLauncherApp:
             if not rurl or not rroom:
                 self.root.after(0, lambda: self.lbl_peer_test.configure(text="Renseigne l'URL du Serveur V2 et le nom du Salon.", fg=AMBER))
                 return
+            self.root.after(0, lambda: self.lbl_peer_test.configure(text=f"⏳ Connexion au salon '{rroom}' (réveil auto cloud jusqu'à 40s si en veille)...", fg=AMBER))
             try:
                 req = urllib.request.Request(f"{rurl}/room/{rroom}/status", headers={"X-Room-Token": rtok} if rtok else {})
-                with urllib.request.urlopen(req, timeout=4.0) as r:
+                with urllib.request.urlopen(req, timeout=45.0) as r:
                     j = json.loads(r.read().decode("utf-8", errors="ignore"))
                 members = ", ".join(m.get("player", "?") for m in j.get("online_members", [])) or "aucun autre connecté"
                 txt = f"✅ Salon V2 '{rroom}' OK | En ligne : {members} | {j.get('voices_count',0)} voix, {j.get('overlays_count',0)} bios"

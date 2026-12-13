@@ -1,9 +1,10 @@
 __pycache__/
 *.pyc
 coop_state.json
-_remote_tts.wav
+_remote_tts*.wav
 friend_voices/
 friend_voices.json
+server/rooms_data/
 config.json
 !config.example.json
 Providers.yaml

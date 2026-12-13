@@ -124,19 +124,27 @@ def main():
     tmp_root = tempfile.mkdtemp(prefix="sntb_v2_e2e_")
     procs = []
     try:
-        # 1. Demarrage du serveur relais V2
+        # 1. Demarrage du serveur relais V2 (avec persistance isolee dans tmp_root)
+        relay_env = dict(os.environ, RELAY_DATA_DIR=os.path.join(tmp_root, "relay_rooms"))
         p_relay = subprocess.Popen(
             [sys.executable, "-B", RELAY_SCRIPT, "--host", "127.0.0.1", "--port", str(RELAY_PORT)],
+            env=relay_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
         procs.append(p_relay)
         health = wait_http_ok(f"http://127.0.0.1:{RELAY_PORT}/health")
-        assert health.get("version") == "2.0.0", f"Version inattendue: {health}"
-        print(f"[OK 1/7] Serveur Relais V2 actif sur :{RELAY_PORT} (version {health['version']})")
+        old_srv_id = health.get("server_id", "")
+        assert str(health.get("version", "")).startswith("2."), f"Version inattendue: {health}"
+        print(f"[OK 1/8] Serveur Relais V2 actif sur :{RELAY_PORT} (version {health['version']}, id={old_srv_id})")
 
-        # 2. Demarrage du PC 1 (Maxence) SEUL dans le salon
+        # 2. Demarrage du PC 1 (Maxence, Hote) SEUL dans le salon avec une bio MJ locale existante
         pc1_dir, db1, ov1 = setup_pc_dir(tmp_root, "pc1_maxence", "Maxence", PC1_PORT, "maleyoungeager")
+        host_bio_fp = os.path.join(ov1, "overlay", "prompts", "quetes", "gerdur_secret.prompt")
+        os.makedirs(os.path.dirname(host_bio_fp), exist_ok=True)
+        with open(host_bio_fp, "w", encoding="utf-8") as bf:
+            bf.write("Gerdur cache une clef ancienne sous son etabli.")
+
         p_pc1 = subprocess.Popen(
             [sys.executable, "-B", os.path.join(pc1_dir, "bridge_daemon.py")],
             cwd=pc1_dir,
@@ -157,27 +165,15 @@ def main():
             time.sleep(0.1)
         assert st1["relay_status"]["connected"], f"PC 1 non connecte au relais: {st1['relay_status']}"
 
-        # PC 1 publie du Lore Mondial + une bio dynamique MJ AVANT l'arrivee de PC 2
+        # PC 1 publie du Lore Mondial AVANT l'arrivee de PC 2 (la bio MJ locale est deja publiee auto par l'Hote !)
         http_json(
             f"http://127.0.0.1:{PC1_PORT}/world-lore",
             method="POST",
             payload={"content": "Un dragon noir a survole Rivebois a l'aube."},
             headers=hdr_coop,
         )
-        # Simuler aussi un fichier overlay/prompts deja publie
-        http_json(
-            f"http://127.0.0.1:{RELAY_PORT}/room/{ROOM}/publish",
-            method="POST",
-            payload={
-                "client_id": "mj_seed",
-                "player": "Maxence",
-                "endpoint": "/sync-overlay",
-                "payload": {"rel_path": "quetes/gerdur_secret.prompt", "content": "Gerdur cache une clef ancienne."},
-            },
-            headers=hdr_room,
-        )
-        time.sleep(0.35)
-        print("[OK 2/7] PC 1 (Maxence) connecte au salon + voix custom, lore et bio MJ publies")
+        time.sleep(0.4)
+        print("[OK 2/8] PC 1 (Hote Maxence) connecte + voix, lore et bio MJ locale publies automatiquement")
 
         # 3. Verification securite mot de passe du salon (401 attendu)
         got_401 = False
@@ -186,7 +182,7 @@ def main():
         except urllib.error.HTTPError as e:
             got_401 = (e.code == 401)
         assert got_401, "Un mauvais mot de passe aurait du renvoyer HTTP 401 !"
-        print("[OK 3/7] Securite Salon V2 verifiee (HTTP 401 sur mauvais mot de passe)")
+        print("[OK 3/8] Securite Salon V2 verifiee (HTTP 401 sur mauvais mot de passe)")
 
         # 4. Demarrage TARDIF du PC 2 (Pote) -> test du rattrapage automatique (catch-up)
         pc2_dir, db2, ov2 = setup_pc_dir(tmp_root, "pc2_pote", "Pote", PC2_PORT, "malenord")
@@ -219,7 +215,7 @@ def main():
         _, rstat = http_json(f"http://127.0.0.1:{RELAY_PORT}/room/{ROOM}/status", headers=hdr_room)
         online_names = sorted({m["player"] for m in rstat.get("online_members", [])})
         assert "Maxence" in online_names and "Pote" in online_names, f"Membres en ligne incomplets: {online_names}"
-        print(f"[OK 4/7] Rattrapage auto & echange de voix reussis ! Joueurs en ligne dans le salon : {online_names}")
+        print(f"[OK 4/8] Rattrapage auto & echange de voix reussis ! Joueurs en ligne dans le salon : {online_names}")
 
         # 5. Dialogue SQLite temps reel : PC 1 (Gerdur -> Maxence) => recu par PC 2 via Long-Polling
         msg_gerdur = "Bienvenue a Rivebois ! Le bois est coupe de frais."
@@ -235,7 +231,7 @@ def main():
             time.sleep(0.03)
         dt_ms = (time.perf_counter() - t0) * 1000.0
         assert got_on_pc2, f"PC 2 n'a pas recu le dialogue de Gerdur ! Hist2={st2.get('recent_history')}"
-        print(f"[OK 5/7] Dialogue SQLite PC 1 -> Serveur V2 -> PC 2 recu en {dt_ms:.0f} ms (poll SQLite 200ms inclus)")
+        print(f"[OK 5/8] Dialogue SQLite PC 1 -> Serveur V2 -> PC 2 recu en {dt_ms:.0f} ms (poll SQLite 200ms inclus)")
 
         # 6. Sens inverse : Dialogue SQLite PC 2 (Pote -> Faendal) + Jet d20 Critique => recu par PC 1
         msg_pote = "Faendal, couvre nos arriere vers le tertre !"
@@ -258,7 +254,7 @@ def main():
                 break
             time.sleep(0.05)
         assert got_pote_msg and got_pote_roll, f"PC 1 n'a pas recu le dialogue/jet d20 de PC 2: {st1.get('recent_history')}"
-        print("[OK 6/7] Sens inverse PC 2 -> Serveur V2 -> PC 1 (Dialogue Faendal + Jet d20 Critique 22/20) recu !")
+        print("[OK 6/8] Sens inverse PC 2 -> Serveur V2 -> PC 1 (Dialogue Faendal + Jet d20 Critique 22/20) recu !")
 
         # 7. Verrou anti-collision PNJ
         _, lk1 = http_json(
@@ -274,9 +270,54 @@ def main():
             headers=hdr_room,
         )
         assert lk1.get("acquired") is True and lk2.get("acquired") is False and lk2.get("holder") == "Maxence", f"Lock inattendu: {lk1} / {lk2}"
-        print("[OK 7/7] Verrou anti-collision PNJ verifie (Gerdur verrouillee par Maxence -> Pote mis en attente)")
+        print("[OK 7/8] Verrou anti-collision PNJ verifie (Gerdur verrouillee par Maxence -> Pote mis en attente)")
 
-        print("\n==> SUCCES TOTAL : 7/7 TESTS REELS V2 PASSES SANS AUCUNE ERREUR !")
+        # 8. Simulation d'un CRASH / SOMMEIL RENDER.COM en pleine partie (RAM 100% videe, seq repart a 0) !
+        p_relay.terminate()
+        p_relay.wait(timeout=3)
+        p_relay2 = subprocess.Popen(
+            [sys.executable, "-B", RELAY_SCRIPT, "--host", "127.0.0.1", "--port", str(RELAY_PORT), "--no-persist"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        procs.append(p_relay2)
+        h2 = wait_http_ok(f"http://127.0.0.1:{RELAY_PORT}/health")
+        new_srv_id = h2.get("server_id", "")
+        assert new_srv_id and new_srv_id != old_srv_id
+
+        # Attendre que PC 1 et PC 2 s'auto-guerissent sur le nouveau server_id et republient voix + bios !
+        deadline = time.time() + 7.0
+        recovered = False
+        while time.time() < deadline:
+            _, st1 = http_json(f"http://127.0.0.1:{PC1_PORT}/status", headers=hdr_coop)
+            _, st2 = http_json(f"http://127.0.0.1:{PC2_PORT}/status", headers=hdr_coop)
+            _, rstat2 = http_json(f"http://127.0.0.1:{RELAY_PORT}/room/{ROOM}/status", headers=hdr_room)
+            if (
+                st1.get("relay_status", {}).get("server_id") == new_srv_id
+                and st2.get("relay_status", {}).get("server_id") == new_srv_id
+                and rstat2.get("overlays_count", 0) >= 1
+                and rstat2.get("voices_count", 0) >= 2
+            ):
+                recovered = True
+                break
+            time.sleep(0.15)
+        assert recovered, f"Auto-guerison incomplete apres redemarrage serveur ! rstat2={rstat2}"
+
+        # Et verifier qu'un dialogue envoye APRES la remise a zero de seq passe immediatement !
+        msg_after_crash = "Sven chante a l'auberge du Geant Endormi !"
+        insert_dialogue_event(db1, "Sven", "Maxence", msg_after_crash)
+        deadline = time.time() + 4.0
+        got_after_crash = False
+        while time.time() < deadline:
+            _, st2 = http_json(f"http://127.0.0.1:{PC2_PORT}/status", headers=hdr_coop)
+            if any(msg_after_crash in str(h.get("text", "")) for h in st2.get("recent_history", [])):
+                got_after_crash = True
+                break
+            time.sleep(0.05)
+        assert got_after_crash, "Dialogue apres redemarrage serveur non recu par PC 2 !"
+        print(f"[OK 8/8] Auto-guerison apres veille/redemarrage serveur RAM vide (srv {old_srv_id} -> {new_srv_id}) + bios/voix republiees + dialogue temps reel repris !")
+
+        print("\n==> SUCCES TOTAL : 8/8 TESTS REELS V2 (Y COMPRIS CRASH/VEILLE SERVEUR) PASSES !")
         return 0
     finally:
         for p in procs:

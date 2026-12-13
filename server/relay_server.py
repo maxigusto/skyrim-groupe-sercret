@@ -15,24 +15,43 @@ Fonctionnalites V2 :
   - Presence en direct des membres connectes
   - Verrou anti-collision PNJ (evite les doubles reponses simultanees)
 """
+import hashlib
 import hmac
 import http.server
 import json
 import os
+import re
 import threading
 import time
 import urllib.parse
+import uuid
 
 MAX_BODY_BYTES = 7_500_000  # 7.5 Mo (permet les voix .wav en base64)
 MAX_EVENTS_PER_ROOM = 120
 LONG_POLL_TIMEOUT_SEC = 25.0
 MEMBER_TTL_SEC = 45.0
+SERVER_ID = uuid.uuid4().hex[:12]
+PERSIST_DIR = os.environ.get(
+    "RELAY_DATA_DIR",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "rooms_data"),
+)
+
+
+def _hash_token(token: str) -> str:
+    if not token:
+        return ""
+    return hashlib.sha256(f"sntb_v2|{token}".encode("utf-8")).hexdigest()
+
+
+def _room_file_path(room_id: str) -> str:
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "_", room_id.lower()).strip("_") or "default"
+    return os.path.join(PERSIST_DIR, f"{safe}.json")
 
 
 class RoomState:
     def __init__(self, room_id: str, token: str):
         self.room_id = room_id
-        self.token = token
+        self.token_hash = _hash_token(token)
         self.cond = threading.Condition()
         self.seq = 0
         self.events = []          # list of {"seq": int, "ts": float, "sender_id": str, "endpoint": str, "payload": dict}
@@ -43,9 +62,54 @@ class RoomState:
         self.npc_locks = {}       # npc_lower -> {"owner": str, "until": float}
 
     def check_token(self, provided: str) -> bool:
-        if not self.token:
+        if not self.token_hash:
             return True
-        return hmac.compare_digest(self.token, str(provided or ""))
+        return hmac.compare_digest(self.token_hash, _hash_token(str(provided or "")))
+
+    def save_snapshot(self):
+        if not PERSIST_DIR:
+            return
+        try:
+            os.makedirs(PERSIST_DIR, exist_ok=True)
+            fp = _room_file_path(self.room_id)
+            tmp = fp + ".tmp"
+            snap = {
+                "room_id": self.room_id,
+                "token_hash": self.token_hash,
+                "seq": self.seq,
+                "voices": self.voices,
+                "overlays": self.overlays,
+                "world_lore": self.world_lore,
+                "updated_at": time.time(),
+            }
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(snap, f, ensure_ascii=False)
+            os.replace(tmp, fp)
+        except Exception:
+            pass
+
+    @classmethod
+    def load_snapshot(cls, room_id: str):
+        if not PERSIST_DIR:
+            return None
+        fp = _room_file_path(room_id)
+        if not os.path.isfile(fp):
+            return None
+        try:
+            with open(fp, "r", encoding="utf-8") as f:
+                snap = json.load(f)
+            inst = cls(room_id, "")
+            inst.token_hash = str(snap.get("token_hash", ""))
+            inst.seq = int(snap.get("seq", 0) or 0)
+            if isinstance(snap.get("voices"), dict):
+                inst.voices = snap["voices"]
+            if isinstance(snap.get("overlays"), dict):
+                inst.overlays = snap["overlays"]
+            if isinstance(snap.get("world_lore"), list):
+                inst.world_lore = snap["world_lore"]
+            return inst
+        except Exception:
+            return None
 
     def touch_member(self, sender_id: str, player_name: str):
         if not sender_id:
@@ -80,20 +144,27 @@ class RoomState:
                 self.events = self.events[-MAX_EVENTS_PER_ROOM:]
 
             # Met a jour l'etat persistant du salon pour le rattrapage auto (catch-up)
+            dirty_persist = False
             if endpoint == "/sync-voice":
                 pkey = str(payload.get("player", "")).strip().lower()
                 if pkey:
                     self.voices[pkey] = payload
+                    dirty_persist = True
             elif endpoint == "/sync-overlay":
                 rel = str(payload.get("rel_path", "")).strip()
                 if rel:
                     self.overlays[rel] = payload
+                    dirty_persist = True
             elif endpoint == "/world-lore":
                 c = str(payload.get("content", "")).strip()
                 if c and c not in self.world_lore:
                     self.world_lore.append(c)
                     if len(self.world_lore) > 50:
                         self.world_lore = self.world_lore[-50:]
+                    dirty_persist = True
+
+            if dirty_persist:
+                self.save_snapshot()
 
             if sender_id:
                 self.members[sender_id] = {
@@ -107,6 +178,7 @@ class RoomState:
         """Renvoie l'etat complet du salon pour un joueur qui rejoint ou se reconnecte apres un crash."""
         with self.cond:
             return {
+                "server_id": SERVER_ID,
                 "seq": self.seq,
                 "voices": list(self.voices.values()),
                 "overlays": list(self.overlays.values()),
@@ -121,6 +193,10 @@ class RoomState:
     def wait_events(self, since_seq: int, sender_id: str, timeout: float = LONG_POLL_TIMEOUT_SEC):
         deadline = time.time() + timeout
         with self.cond:
+            # Si since_seq > self.seq, le serveur vient de redemarrer : repond immediatement (0 ms)
+            # pour que le client relance aussitot son catch-up sans attendre la fin du long-poll !
+            if since_seq > self.seq:
+                return [], self.seq
             while True:
                 pending = [
                     e for e in self.events
@@ -154,7 +230,12 @@ def get_or_create_room(room_id: str, token: str) -> tuple[RoomState, bool]:
     with ROOMS_LOCK:
         room = ROOMS.get(room_id)
         if room is None:
+            loaded = RoomState.load_snapshot(room_id)
+            if loaded is not None:
+                ROOMS[room_id] = loaded
+                return loaded, loaded.check_token(token)
             room = RoomState(room_id, token)
+            room.save_snapshot()
             ROOMS[room_id] = room
             return room, True
         return room, room.check_token(token)
@@ -192,7 +273,8 @@ class RelayHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, {
                 "ok": True,
                 "service": "SkyrimNet Together Bridge V2 Relay Server",
-                "version": "2.0.0",
+                "version": "2.1.0",
+                "server_id": SERVER_ID,
                 "active_rooms": rcount,
             })
             return
@@ -218,6 +300,7 @@ class RelayHandler(http.server.BaseHTTPRequestHandler):
             if action == "status":
                 self._send_json(200, {
                     "ok": True,
+                    "server_id": SERVER_ID,
                     "room": room_id,
                     "seq": room.seq,
                     "online_members": room.online_members(),
@@ -239,6 +322,7 @@ class RelayHandler(http.server.BaseHTTPRequestHandler):
                 events, latest_seq = room.wait_events(since, sender_id, timeout=timeout)
                 self._send_json(200, {
                     "ok": True,
+                    "server_id": SERVER_ID,
                     "seq": latest_seq,
                     "events": events,
                     "online_members": room.online_members(),
@@ -298,13 +382,17 @@ class RelayHandler(http.server.BaseHTTPRequestHandler):
 
 
 def main():
+    global PERSIST_DIR
     import argparse
     parser = argparse.ArgumentParser(description="SkyrimNet Together Bridge V2 Relay Server")
     parser.add_argument("--host", default=os.environ.get("HOST", "0.0.0.0"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8770")))
+    parser.add_argument("--no-persist", action="store_true", help="Desactive la sauvegarde disque des salons (RAM pure)")
     args = parser.parse_args()
+    if args.no_persist:
+        PERSIST_DIR = ""
     server = http.server.ThreadingHTTPServer((args.host, args.port), RelayHandler)
-    print(f"[SKYRIMNET COOP RELAY V2] Serveur Salon JDR actif sur http://{args.host}:{args.port}", flush=True)
+    print(f"[SKYRIMNET COOP RELAY V2.1] Serveur Salon JDR actif sur http://{args.host}:{args.port} (id={SERVER_ID})", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
