@@ -1011,7 +1011,7 @@ class CoopLauncherApp:
 
         p2p_row = tk.Frame(self.panel_v1, bg=CARD_SUB)
         p2p_row.pack(fill="x")
-        f_peers = self._labeled_field(p2p_row, "IP(S) DE TES AMIS (UNE PAR LIGNE, EX: 100.112.201.27:8765)", bg=CARD_SUB, padx=(0, 12), expand=True, fill="x")
+        f_peers = self._labeled_field(p2p_row, "IP(S) DE TES AMIS (UNE PAR LIGNE, EX: 100.64.0.10:8765)", bg=CARD_SUB, padx=(0, 12), expand=True, fill="x")
         self.txt_peers = tk.Text(
             f_peers,
             bg=INPUT_BG,
