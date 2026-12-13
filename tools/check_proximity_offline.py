@@ -55,21 +55,36 @@ def main():
             ("PNJ a 45 m (3150 unites)", [{"name": "Hulda", "distance": 3150.0}], "Hulda", 20, False),
             ("PNJ a 22.9 m (1603 unites)", [{"name": "Hulda", "distance": 1603.0}], "Hulda", 20, False),
             ("PNJ a 19 m (1330 unites)", [{"name": "Hulda", "distance": 1330.0}], "Hulda", 20, True),
-            ("PNJ inconnu (fail-open)", [{"name": "Autre", "distance": 210.0}], "Garde X", 20, True),
-            ("liste vide (fail-open)", [], "Hulda", 20, True),
+            ("PNJ dans une autre ville / absent de la zone (3 joueurs)", [{"name": "Autre", "distance": 210.0}], "Gerdur", 20, False),
+            ("liste vide / API hors-ligne (fail-open)", [], "Hulda", 20, True),
             ("filtre desactive", [{"name": "Hulda", "distance": 69930.0}], "Hulda", 0, True),
             ("insensible a la casse", [{"name": "HULDA", "distance": 560.0}], "hulda", 20, True),
         ]:
             b.fetch_skyrimnet_nearby_characters = (lambda u, timeout=2.5, c=chars: c)
             check(label, b.is_actor_near(cfg, name, dist), expected)
 
-        print("D) Ami dans une autre cellule (remote_count = 0)")
+        print("D) Transition de porte vs autre cellule (remote_count = 0)")
         with open(state_fp, "w", encoding="utf-8") as f:
             json.dump({"int": {"remote_count": 0}, "string": {"local_player": "Maxence"}}, f)
-        b.fetch_skyrimnet_nearby_characters = (lambda u, timeout=2.5: [{"name": "Hulda", "distance": 1.0}])
-        check("remote_count=0 -> non audible", b.is_actor_near(cfg, "Hulda", 20), False)
+        b.fetch_skyrimnet_nearby_characters = (lambda u, timeout=2.5: [{"name": "Hulda", "distance": 140.0}])
+        check("remote_count=0 en retard mais PNJ a 2m -> audible (zero faux negatif)", b.is_actor_near(cfg, "Hulda", 20), True)
+        b.fetch_skyrimnet_nearby_characters = (lambda u, timeout=2.5: [])
+        check("remote_count=0 et cellule vide -> non audible", b.is_actor_near(cfg, "Hulda", 20), False)
     finally:
         b.fetch_skyrimnet_nearby_characters = original
+
+    print("E) Filtrage anti-bruit SQLite & nettoyage PocketTTS")
+    check("dialogue IA reel", b.is_relayable_dialogue_event("dialogue", {"dialogue": "Bonjour Maxou."}), True)
+    check("dialogue joueur texte", b.is_relayable_dialogue_event("dialogue_player_text", {"dialogue": "bonjour"}), True)
+    check("cri combat dialogue_background ignore", b.is_relayable_dialogue_event("dialogue_background", {"dialogue": "Yearrgh !"}), False)
+    check("gamemaster_dialogue anglais ignore", b.is_relayable_dialogue_event("gamemaster_dialogue", {"dialogue": "Gerdur initiates conversation with Maxou"}), False)
+    check("vanilla dialogue_npc ignore", b.is_relayable_dialogue_event("dialogue_npc", {"dialogue": "Hé, face de limace !"}), False)
+    check(
+        "didascalies retirees pour TTS",
+        b.strip_rp_actions_for_tts("*Gerdur se raidit, le regard glacial*\n\nComment oses-tu me parler ainsi ?"),
+        "Comment oses-tu me parler ainsi ?",
+    )
+    check("action muette pure -> silence TTS", b.strip_rp_actions_for_tts("*Gerdur hoche la tete*"), "")
 
     print("E) storage_util_dir vide ne lit pas le dossier courant")
     check("etat vide -> {}", b.read_live_papyrus_state({"storage_util_dir": ""}), {})

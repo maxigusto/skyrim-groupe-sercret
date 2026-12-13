@@ -513,6 +513,37 @@ def play_wav_bytes_async(wav_bytes):
         pass
 
 
+# Seuls les vrais dialogues IA / joueurs doivent etre relayes aux amis (exclut les cris de combat
+# 'dialogue_background', les instructions internes en anglais 'gamemaster_dialogue' et les phrases vanilla 'dialogue_npc').
+RELAYABLE_DIALOGUE_EVENT_TYPES = {
+    "dialogue",
+    "dialogue_player_text",
+    "dialogue_player_stt",
+    "dialogue_player_voice",
+}
+
+
+def is_relayable_dialogue_event(etype: str, d: dict) -> bool:
+    if not isinstance(d, dict) or "dialogue" not in d:
+        return False
+    et = str(etype or "").strip().lower()
+    if et in RELAYABLE_DIALOGUE_EVENT_TYPES or et.startswith("dialogue_player_"):
+        return True
+    # 'dialogue_player' sans suffixe : uniquement si speaker ou listener est renseigne (exclut les clics menu vanilla Helgen)
+    if et == "dialogue_player" and (d.get("speaker") or d.get("listener")):
+        return True
+    return False
+
+
+def strip_rp_actions_for_tts(text: str) -> str:
+    """Retire les didascalies *entre asterisques* uniquement pour la synthese vocale PocketTTS
+    (le texte complet avec *actions* reste conserve dans le HUD et la memoire partagee)."""
+    s = str(text or "")
+    s = re.sub(r"\*[^*\n]{1,300}\*", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
 def db_watcher_loop(state: CoopState, stop_event: threading.Event):
     cfg = state.cfg
     local_player = cfg["player_name"]
@@ -575,7 +606,7 @@ def db_watcher_loop(state: CoopState, stop_event: threading.Event):
                             d = json.loads(edata)
                         except Exception:
                             continue
-                        if "dialogue" in d:
+                        if is_relayable_dialogue_event(etype, d):
                             live_local = read_live_strings(cfg).get("local_player") or local_player
                             speaker = d.get("speaker") or "?"
                             listener = d.get("listener") or live_local
@@ -588,21 +619,17 @@ def db_watcher_loop(state: CoopState, stop_event: threading.Event):
                                 listener = live_local
                             added = state.add_dialogue(speaker, listener, text, live_local)
                             if added:
-                                # Proximite LOCALE (qui entend cette replique sur mon PC) -> transmise au pair
-                                audible, npc_name, dist_m = compute_audibility(cfg, speaker, listener, live_local)
-                                if audible:
-                                    print(f"[LOCAL -> PEER] {speaker} -> {listener}: {text}")
-                                else:
-                                    print(f"[LOCAL -> PEER] (hors de portee {dist_m}m) {speaker} -> {listener}: {text}")
+                                npc_name = resolve_heard_npc_name(speaker, listener, live_local, cfg)
+                                print(f"[LOCAL -> SALON] {speaker} -> {listener}: {text}")
                                 call_sntb_async(cfg, "UpdateSharedHistory", [state.format_history_block()])
                                 wav_b64 = None
-                                # Pas de WAV si personne n'entend -> economie de bande passante
-                                if speaker != live_local and audible:
+                                if speaker != live_local:
                                     wav_path = find_latest_tts_wav(cfg, last_audio_ts)
                                     if wav_path:
                                         last_audio_ts = os.path.getmtime(wav_path)
                                         with open(wav_path, "rb") as wf:
                                             wav_b64 = base64.b64encode(wf.read()).decode("ascii")
+                                # Ne pre-fige PAS 'audible' cote emetteur : chaque PC recepteur calcule sa propre distance au PNJ !
                                 send_to_peer_async(
                                     cfg,
                                     "/sync-dialogue",
@@ -613,9 +640,7 @@ def db_watcher_loop(state: CoopState, stop_event: threading.Event):
                                         "source_player": live_local,
                                         "player_description": cfg.get("player_description", ""),
                                         "audio_b64": wav_b64,
-                                        "audible": audible,
                                         "heard_npc": npc_name,
-                                        "hear_distance_m": dist_m,
                                     },
                                 )
 
@@ -815,17 +840,30 @@ def _api_distance_to_meters(cfg, raw_distance):
 
 
 def is_actor_near(cfg, actor_name, max_dist_m):
-    """True si le PNJ de ce nom est a moins de max_dist_m metres du joueur local.
-    Strategie fail-OPEN : toute erreur / nom introuvable => audible (on ne coupe jamais un dialogue valide).
-    Unite : nearby-characters renvoie deja des METRES (ex: '22.92 meters away')."""
+    """True si le PNJ de ce nom est a moins de max_dist_m metres du joueur local (PC RECEPTEUR).
+    - Si le PNJ est present dans nearby-characters : verifie sa vraie distance en metres (meme si remote_count
+      a 2s de retard juste apres avoir franchi une porte -> zero faux 'hors de portee').
+    - Si nearby-characters renvoie les PNJ de notre cellule mais PAS ce PNJ : il est trop loin / dans une autre
+      ville (supporte 3+ joueurs repartis dans plusieurs villes) -> False.
+    - Si l'API SkyrimNet est hors-ligne / liste vide : bloque si remote_count == 0, sinon fail-open True."""
     if max_dist_m is None or max_dist_m <= 0:
         return True
     target = _norm_name(actor_name)
     if not target:
         return True
 
-    # 1) L'avatar de l'ami est-il dans notre cellule ? (etat ecrit nativement par SNTB_Controller)
-    # Important : ne bloque QUE si le fichier JSON existe et contient reellement "int": {"remote_count": 0}
+    # 1) Distance reelle du PNJ autour du joueur local via l'API SkyrimNet (compat 1.4.2 + fallback 1.3.1)
+    chars = fetch_skyrimnet_nearby_characters(cfg.get("skyrimnet_url", ""), timeout=1.5)
+    if chars:
+        for c in chars:
+            if _norm_name(c.get("name")) == target:
+                dist_m = _api_distance_to_meters(cfg, c.get("distance", 0))
+                print(f"[PROXIMITE] '{actor_name}' : {c.get('distance')} unites = {dist_m:.1f} m (portee {max_dist_m:.0f} m)")
+                return dist_m <= max_dist_m
+        print(f"[PROXIMITE] '{actor_name}' absent des {len(chars)} PNJ proches de notre zone -> hors de portee")
+        return False
+
+    # 2) Liste vide (API en chargement / cellule vide / hors-jeu) : si Papyrus confirme 0 compagnon proche -> silencieux
     try:
         pstate = read_live_papyrus_state(cfg)
         if isinstance(pstate, dict) and isinstance(pstate.get("int"), dict) and "remote_count" in pstate["int"]:
@@ -833,18 +871,6 @@ def is_actor_near(cfg, actor_name, max_dist_m):
                 return False
     except Exception:
         pass
-
-    # 2) Distance du PNJ via l'API SkyrimNet (compat 1.4.2 + fallback 1.3.1)
-    chars = fetch_skyrimnet_nearby_characters(cfg.get("skyrimnet_url", ""), timeout=1.5)
-    if not chars:
-        return True
-    for c in chars:
-        if _norm_name(c.get("name")) == target:
-            dist_m = _api_distance_to_meters(cfg, c.get("distance", 0))
-            print(f"[PROXIMITE] '{actor_name}' : {c.get('distance')} unites = {dist_m:.1f} m (portee {max_dist_m:.0f} m)")
-            return dist_m <= max_dist_m
-    # 3) PNJ absent de la liste : il est peut-etre hors top-N => fail-open explicite
-    print(f"[PROXIMITE] '{actor_name}' introuvable dans nearby-characters -> fail-open (audible)")
     return True
 
 
@@ -881,14 +907,15 @@ def gather_live_mj_context(state: CoopState):
         try:
             con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
             cur = con.cursor()
-            ev_rows = cur.execute("SELECT event_data FROM events ORDER BY id DESC LIMIT 18").fetchall()
-            for (ed,) in reversed(ev_rows):
+            ev_rows = cur.execute("SELECT event_type, event_data FROM events ORDER BY id DESC LIMIT 40").fetchall()
+            for et, ed in reversed(ev_rows):
                 try:
                     d = json.loads(ed)
-                    if "dialogue" in d:
+                    if is_relayable_dialogue_event(et, d):
                         ctx["recent_dialogues"].append(f"{d.get('speaker','?')} -> {d.get('listener','?')}: {d.get('dialogue','')}")
                 except Exception:
                     pass
+            ctx["recent_dialogues"] = ctx["recent_dialogues"][-18:]
             try:
                 m_rows = cur.execute(
                     "SELECT COALESCE(u.actor_name, 'MONDE'), m.content FROM memories m "
@@ -1209,6 +1236,9 @@ def _stream_and_play_audio_id(sn_url: str, audio_id: str, is_v142: bool = True):
 
 def synthesize_custom_voice_profile(cfg, profile: dict, speaker_name: str, text: str) -> bool:
     """Joue un texte avec une voix custom d'ami (clonage .wav zero-shot OU preset Skyrim via VirtualNPC)."""
+    spoken = strip_rp_actions_for_tts(text)
+    if not spoken:
+        return True
     sn_url = cfg["skyrimnet_url"].rstrip("/")
     kind = profile.get("kind")
 
@@ -1219,7 +1249,7 @@ def synthesize_custom_voice_profile(cfg, profile: dict, speaker_name: str, text:
             body = json.dumps({
                 "voice_type_id": "maleeventoned",
                 "sample_path": os.path.abspath(wav_path),
-                "test_text": str(text).strip(),
+                "test_text": spoken,
             }).encode("utf-8")
             try:
                 req = urllib.request.Request(
@@ -1252,7 +1282,7 @@ def synthesize_custom_voice_profile(cfg, profile: dict, speaker_name: str, text:
                 try:
                     req2 = urllib.request.Request(
                         f"{sn_url}/config?api=test-tts",
-                        data=json.dumps({"text": str(text).strip(), "actorUUID": uv}).encode("utf-8"),
+                        data=json.dumps({"text": spoken, "actorUUID": uv}).encode("utf-8"),
                         headers={"Content-Type": "application/json"},
                         method="POST",
                     )
@@ -1328,7 +1358,8 @@ def resolve_actor_uuid_for_tts(cfg, speaker_name: str):
 
 
 def play_pockettts_for_speaker_async(cfg, speaker_name, text):
-    if not text:
+    spoken = strip_rp_actions_for_tts(text)
+    if not spoken:
         return
     def _run():
         try:
@@ -1337,7 +1368,7 @@ def play_pockettts_for_speaker_async(cfg, speaker_name, text):
             if sp_key:
                 fvoices = load_friend_voices()
                 prof = fvoices.get(sp_key)
-                if prof and synthesize_custom_voice_profile(cfg, prof, speaker_name, text):
+                if prof and synthesize_custom_voice_profile(cfg, prof, speaker_name, spoken):
                     return
 
             sn_url = cfg["skyrimnet_url"].rstrip("/")
@@ -1352,7 +1383,7 @@ def play_pockettts_for_speaker_async(cfg, speaker_name, text):
             is_v142 = False
             # 1) Essai endpoint SkyrimNet 1.4.2 (/config?api=test-tts) puis fallback 1.3.1 (/test?api=tts)
             for uv in uuid_variants:
-                payload = {"text": str(text).strip()}
+                payload = {"text": spoken}
                 if uv:
                     payload["actorUUID"] = uv
                     payload["character_uuid"] = uv
@@ -1627,27 +1658,25 @@ def make_handler(state: CoopState):
                 text = data.get("text", "")
                 added = state.add_dialogue(speaker, listener, text, src_p)
                 if added:
-                    # Proximite : le pair a deja filtre -> on respecte son verdict ; sinon on evalue localement.
-                    audible = data.get("audible")
-                    if not isinstance(audible, bool):
-                        audible, _npc, _d = compute_audibility(state.cfg, speaker, listener, src_p)
+                    # Proximite evaluee 100% sur CE PC recepteur (supporte 2, 3, 4+ joueurs dans des zones differentes)
+                    audible, _npc, _d = compute_audibility(state.cfg, speaker, listener, src_p)
+                    call_sntb_async(state.cfg, "UpdateSharedHistory", [state.format_history_block()])
                     if audible:
                         print(f"[PEER -> LOCAL] {speaker} -> {listener}: {text}")
-                    else:
-                        print(f"[PEER -> LOCAL] (hors de portee) {speaker} -> {listener}: {text}")
-                    call_sntb_async(state.cfg, "UpdateSharedHistory", [state.format_history_block()])
-                    if speaker == src_p:
-                        call_sntb_async(state.cfg, "SyncRemotePlayerSpeech", [src_p, listener, text, False])
-                    else:
-                        call_sntb_async(state.cfg, "RelayNpcReply", [speaker, listener, text])
-                    if audible and state.cfg.get("play_remote_audio", True):
-                        if data.get("audio_b64"):
-                            try:
-                                play_wav_bytes_async(base64.b64decode(data["audio_b64"]))
-                            except Exception:
-                                play_pockettts_for_speaker_async(state.cfg, speaker, text)
+                        if speaker == src_p:
+                            call_sntb_async(state.cfg, "SyncRemotePlayerSpeech", [src_p, listener, text, False])
                         else:
-                            play_pockettts_for_speaker_async(state.cfg, speaker, text)
+                            call_sntb_async(state.cfg, "RelayNpcReply", [speaker, listener, text])
+                        if state.cfg.get("play_remote_audio", True):
+                            if data.get("audio_b64"):
+                                try:
+                                    play_wav_bytes_async(base64.b64decode(data["audio_b64"]))
+                                except Exception:
+                                    play_pockettts_for_speaker_async(state.cfg, speaker, text)
+                            else:
+                                play_pockettts_for_speaker_async(state.cfg, speaker, text)
+                    else:
+                        print(f"[PEER -> LOCAL] (hors de portee -> memoire seule) {speaker} -> {listener}: {text}")
                 self._send_json(200, {"ok": True, "added": added, "audible": locals().get("audible")})
                 return
 
