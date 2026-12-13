@@ -2539,10 +2539,14 @@ def run_dice_dialog_window(b64_payload: str):
     MUTED_D = "#94a3b8"
 
     root = tk.Tk()
-    root.title("Jet de Dés JDR (d20)")
-    root.overrideredirect(True)
+    root.title("🎲 Jet de Dés JDR (d20)")
+    root.resizable(False, False)
     root.configure(bg=BORDER_D)
     root.wm_attributes("-topmost", True)
+    try:
+        root.wm_attributes("-toolwindow", True)
+    except Exception:
+        pass
 
     W, H = 500, 265
     sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
@@ -2663,21 +2667,19 @@ def run_dice_dialog_window(b64_payload: str):
     def _force_front_over_skyrim():
         try:
             user32 = ctypes.windll.user32
-            kernel32 = ctypes.windll.kernel32
             hwnd = user32.GetParent(root.winfo_id()) or root.winfo_id()
-            fg_tid = user32.GetWindowThreadProcessId(sky_hwnd, None) if sky_hwnd else 0
-            my_tid = kernel32.GetCurrentThreadId()
-            if fg_tid and fg_tid != my_tid:
-                user32.AttachThreadInput(fg_tid, my_tid, True)
-            # HWND_TOPMOST (-1) | SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW
+            # Astuce Win32 standard pour contourner le ForegroundLockTimeout sur un jeu DX11 Borderless :
+            # un appui/relachement ALT virtuel + SwitchToThisWindow + HWND_TOPMOST
+            user32.keybd_event(0x12, 0, 0, 0)
+            user32.keybd_event(0x12, 0, 0x0002, 0)
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
             user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)
-            user32.BringWindowToTop(hwnd)
+            user32.SwitchToThisWindow(hwnd, True)
             user32.SetForegroundWindow(hwnd)
-            if fg_tid and fg_tid != my_tid:
-                user32.AttachThreadInput(fg_tid, my_tid, False)
         except Exception:
             pass
         try:
+            root.lift()
             root.focus_force()
             ent_int.focus_set()
         except Exception:
