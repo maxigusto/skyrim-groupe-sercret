@@ -2277,6 +2277,8 @@ def run_dice_overlay_window(b64_payload: str, mute_sfx: bool = False):
         set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
         ex = get_long(hwnd, GWL_EXSTYLE)
         set_long(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+        # Force HWND_TOPMOST par-dessus Skyrim Borderless 1080p sans prendre le focus (SWP_NOACTIVATE)
+        user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040)
     except Exception:
         pass
 
@@ -2602,6 +2604,16 @@ def run_dice_dialog_window(b64_payload: str):
         bg=BG_D, fg=FG_D, selectcolor=INP_D, activebackground=BG_D, font=("Segoe UI", 9),
     ).pack(side="left")
 
+    def _close_and_restore(_ev=None):
+        try:
+            root.destroy()
+        finally:
+            if sky_hwnd:
+                try:
+                    ctypes.windll.user32.SetForegroundWindow(sky_hwnd)
+                except Exception:
+                    pass
+
     def _submit(_ev=None):
         npc_val = ent_npc.get().strip()
         sk_val = var_sk.get().strip() or "Persuasion"
@@ -2611,7 +2623,7 @@ def run_dice_dialog_window(b64_payload: str):
         except ValueError:
             bon_val = 0
         react_val = bool(var_react.get())
-        root.destroy()
+        _close_and_restore()
 
         headers = {"Content-Type": "application/json"}
         if token:
@@ -2635,13 +2647,45 @@ def run_dice_dialog_window(b64_payload: str):
         relief="flat", font=("Segoe UI", 10, "bold"), padx=14, pady=6, cursor="hand2",
     ).pack(side="right")
     tk.Button(
-        r3, text="Annuler", command=root.destroy, bg=CARD_D, fg=MUTED_D,
+        r3, text="Annuler", command=_close_and_restore, bg=CARD_D, fg=MUTED_D,
         relief="flat", font=("Segoe UI", 9), padx=10, pady=6, cursor="hand2",
     ).pack(side="right", padx=(0, 8))
 
     root.bind("<Return>", _submit)
-    root.bind("<Escape>", lambda _e: root.destroy())
-    root.after(40, lambda: (root.focus_force(), ent_int.focus_set()))
+    root.bind("<Escape>", _close_and_restore)
+
+    sky_hwnd = 0
+    try:
+        sky_hwnd = ctypes.windll.user32.GetForegroundWindow()
+    except Exception:
+        pass
+
+    def _force_front_over_skyrim():
+        try:
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            hwnd = user32.GetParent(root.winfo_id()) or root.winfo_id()
+            fg_tid = user32.GetWindowThreadProcessId(sky_hwnd, None) if sky_hwnd else 0
+            my_tid = kernel32.GetCurrentThreadId()
+            if fg_tid and fg_tid != my_tid:
+                user32.AttachThreadInput(fg_tid, my_tid, True)
+            # HWND_TOPMOST (-1) | SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW
+            user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+            if fg_tid and fg_tid != my_tid:
+                user32.AttachThreadInput(fg_tid, my_tid, False)
+        except Exception:
+            pass
+        try:
+            root.focus_force()
+            ent_int.focus_set()
+        except Exception:
+            pass
+
+    root.update_idletasks()
+    _force_front_over_skyrim()
+    root.after(60, _force_front_over_skyrim)
     root.mainloop()
 
 
