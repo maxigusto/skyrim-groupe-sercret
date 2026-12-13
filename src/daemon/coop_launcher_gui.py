@@ -271,9 +271,10 @@ class CoopLauncherApp:
         self.btn_toggle_daemon = self._make_btn(btn_row, "▶  DÉMARRER LA PASSERELLE", self.toggle_daemon, bg=GREEN)
         self.btn_toggle_daemon.pack(side="left", padx=(0, 8))
 
-        self._make_btn(btn_row, "🌐 Ouvrir Dashboard Web (:8765)", lambda: webbrowser.open(f"http://127.0.0.1:{self.cfg.get('listen_port', 8765)}"), bg="#374151").pack(side="left", padx=4)
-        self._make_btn(btn_row, "🧠 Ouvrir SkyrimNet (:8080)", lambda: webbrowser.open(self.cfg.get("skyrimnet_url", "http://127.0.0.1:8080")), bg="#374151").pack(side="left", padx=4)
-        self._make_btn(btn_row, "🔌 Tester connexion amis", self.test_peers_async, bg=ACCENT).pack(side="left", padx=4)
+        self._make_btn(btn_row, "🌐 Dashboard (:8765)", lambda: webbrowser.open(f"http://127.0.0.1:{self.cfg.get('listen_port', 8765)}"), bg="#374151").pack(side="left", padx=4)
+        self._make_btn(btn_row, "🧠 SkyrimNet (:8080)", lambda: webbrowser.open(self.cfg.get("skyrimnet_url", "http://127.0.0.1:8080")), bg="#374151").pack(side="left", padx=4)
+        self._make_btn(btn_row, "🔌 Tester amis", self.test_peers_async, bg=ACCENT).pack(side="left", padx=4)
+        self._make_btn(btn_row, "🔄 MAJ GitHub", self.update_from_github_async, bg="#0891b2").pack(side="left", padx=4)
 
         self.lbl_peer_test = tk.Label(top, text="", bg=CARD, fg=MUTED, font=("Segoe UI", 9))
         self.lbl_peer_test.pack(anchor="w", pady=(6, 0))
@@ -840,6 +841,57 @@ class CoopLauncherApp:
     def test_peers_async(self):
         self.lbl_peer_test.configure(text="Test en cours...", fg=AMBER)
         threading.Thread(target=self._test_peers_worker, daemon=True).start()
+
+    def update_from_github_async(self):
+        self.lbl_peer_test.configure(text="Téléchargement des mises à jour depuis GitHub...", fg=AMBER)
+        threading.Thread(target=self._update_from_github_worker, daemon=True).start()
+
+    def _update_from_github_worker(self):
+        base_url = "https://raw.githubusercontent.com/maxigusto/skyrimnet-coop/main"
+        targets = [
+            ("src/daemon/bridge_daemon.py", os.path.join(BASE_DIR, "bridge_daemon.py"), "py"),
+            ("src/daemon/coop_launcher_gui.py", os.path.join(BASE_DIR, "coop_launcher_gui.py"), "py"),
+        ]
+        # Si le lanceur est dans le mod MO2, met aussi a jour SNTB_Controller.pex automatiquement !
+        mo2_scripts = os.path.normpath(os.path.join(BASE_DIR, "..", "..", "..", "Scripts"))
+        if os.path.isdir(mo2_scripts):
+            targets.append(("dist/Scripts/SNTB_Controller.pex", os.path.join(mo2_scripts, "SNTB_Controller.pex"), "pex"))
+
+        updated = []
+        errors = []
+        for rel_url, dest_path, kind in targets:
+            try:
+                req = urllib.request.Request(f"{base_url}/{rel_url}", headers={"Cache-Control": "no-cache"})
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    raw = r.read()
+                if kind == "py":
+                    txt = raw.decode("utf-8")
+                    compile(txt, os.path.basename(dest_path), "exec")
+                elif kind == "pex":
+                    if len(raw) < 16 or raw[:4] != b"\xFA\x57\xC0\xDE":
+                        raise ValueError("Magic PEX invalide")
+                old = open(dest_path, "rb").read() if os.path.exists(dest_path) else b""
+                if raw != old:
+                    with open(dest_path, "wb") as f:
+                        f.write(raw)
+                    updated.append(os.path.basename(dest_path))
+            except Exception as e:
+                errors.append(f"{os.path.basename(dest_path)}: {e}")
+
+        def _done():
+            if errors:
+                self.lbl_peer_test.configure(text="⚠ MAJ partielle : " + " | ".join(errors), fg=RED)
+                self._log("[MAJ GITHUB] Erreurs : " + "; ".join(errors))
+            elif updated:
+                msg = f"✅ Mis à jour depuis GitHub : {', '.join(updated)} (relance le lanceur pour appliquer)."
+                self.lbl_peer_test.configure(text=msg, fg=GREEN)
+                self._log("[MAJ GITHUB] " + msg)
+                messagebox.showinfo("Mise à jour terminée", msg + "\n\nTon config.json n'a pas été modifié.")
+            else:
+                self.lbl_peer_test.configure(text="✅ Déjà à la toute dernière version de GitHub !", fg=GREEN)
+                self._log("[MAJ GITHUB] Déjà à jour.")
+
+        self.root.after(0, _done)
 
     def _test_peers_worker(self):
         peers = self.cfg.get("peer_urls") or ([self.cfg["peer_url"]] if self.cfg.get("peer_url") else [])

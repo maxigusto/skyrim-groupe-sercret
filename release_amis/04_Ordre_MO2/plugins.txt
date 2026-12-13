@@ -1,0 +1,14 @@
+# This file is used by Skyrim to keep track of your downloaded content.
+# Please do not modify this file.
+*SNRom_Integration.esl
+*ConfigureCommentaryRate.esl
+*SkyUI_SE.esp
+*MCMHelper.esp
+*SkyrimTogether.esp
+*SkyrimTogetherQuestPatches.esp
+*SkyrimNet.esp
+*STFU.esp
+*SeverActions.esp
+*SeversHearth.esp
+*UIExtensions.esp
+*SkyrimNetTogetherBridge.esp
