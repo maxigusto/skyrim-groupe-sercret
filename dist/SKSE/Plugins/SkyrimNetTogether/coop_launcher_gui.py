@@ -1,12 +1,14 @@
 """
-SkyrimNet Together Bridge - Logiciel Lanceur & Configurateur Coop JDR (v1.2)
+SkyrimNet Together Bridge - Logiciel Lanceur & Configurateur Coop JDR (v2.2 UI)
 Interface graphique autonome (tkinter + stdlib, zero dependance externe) :
-  - Configuration visuelle de config.json (plus besoin d'editer du JSON)
-  - Detection auto IP LAN & Tailscale + test de connexion vers les amis (multi-joueurs)
-  - Selecteur de dossier MO2 overwrite + ouverture Pare-feu Windows en 1 clic
-  - Demarrage / Arret integre de bridge_daemon.py + statut temps reel (:8765 / :8080 / joueurs)
-  - Fil de discussion JDR en direct + Lore mondial + Relais Option B + Outils MJ
+  - Mise en page claire en cartes bordees, support High-DPI Windows, defilement fluide
+  - Bascule dynamique V2 Serveur Salon JDR / V1 P2P Direct (masque les champs inutiles)
+  - Detection auto IP LAN & Tailscale + test de connexion vers le Salon V2 ou les amis
+  - Selecteur de dossier MO2 overwrite + voix custom (.wav / Skyrim) + Pare-feu 1 clic
+  - Demarrage / Arret integre de bridge_daemon.py + statut temps reel (Passerelle / SkyrimNet / Salon / Joueurs)
+  - Fil de discussion JDR colorise + Des d20 + Opinions + Lore/Narrateur + Maitre du Jeu IA
 """
+import ctypes
 import json
 import os
 import re
@@ -20,19 +22,48 @@ import webbrowser
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
+# Nettete Haute-DPI sous Windows 10/11 (evite le flou a 125% / 150%)
+if sys.platform == "win32":
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 DAEMON_SCRIPT = os.path.join(BASE_DIR, "bridge_daemon.py")
 
-BG = "#0f1218"
-CARD = "#191e29"
-INPUT_BG = "#10141d"
-FG = "#e5e7eb"
-MUTED = "#9ca3af"
+# Palette sombre haute-lisibilite
+BG = "#0b0f17"
+HEADER_BG = "#101724"
+CARD = "#151d2b"
+CARD_SUB = "#101622"
+BORDER = "#263349"
+BORDER_ACCENT = "#3b82f6"
+INPUT_BG = "#0c111b"
+FG = "#f1f5f9"
+MUTED = "#94a3b8"
+TITLE_FG = "#93c5fd"
+SECTION_FG = "#bfdbfe"
+
 ACCENT = "#2563eb"
+ACCENT_HOVER = "#1d4ed8"
+BTN_DARK = "#283447"
+BTN_DARK_HOVER = "#36465e"
 GREEN = "#10b981"
+GREEN_HOVER = "#059669"
 RED = "#ef4444"
+RED_HOVER = "#dc2626"
 AMBER = "#f59e0b"
+PURPLE = "#7c3aed"
+PURPLE_HOVER = "#6d28d9"
+CYAN = "#0891b2"
+CYAN_HOVER = "#0e7490"
+BRONZE = "#b45309"
+BRONZE_HOVER = "#92400e"
 
 
 def detect_local_ips():
@@ -63,7 +94,6 @@ def normalize_peer_url(raw):
         return ""
     if not s.startswith("http://") and not s.startswith("https://"):
         s = "http://" + s
-    # Ajoute :8765 si aucun port n'est specifie
     after_scheme = s.split("://", 1)[1].rstrip("/")
     if ":" not in after_scheme:
         s = s.rstrip("/") + ":8765"
@@ -99,6 +129,10 @@ def load_config():
     default = {
         "role": "host",
         "sync_mode": "option_a",
+        "transport_mode": "relay",
+        "relay_url": "https://skyrimnet-coop-relay-v2.onrender.com",
+        "relay_room": "tamriel-coop",
+        "relay_token": "",
         "player_name": "Aventurier",
         "player_description": "Aventurier voyageant avec son groupe.",
         "peer_url": "",
@@ -109,12 +143,13 @@ def load_config():
         "skyrimnet_overwrite_dir": "",
         "storage_util_dir": "",
         "play_remote_audio": True,
+        "hear_distance_m": 20,
         "poll_interval_sec": 0.6,
         "max_shared_history": 15,
     }
     if os.path.exists(CONFIG_PATH):
         try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
                 loaded = json.load(f)
             default.update(loaded)
         except Exception:
@@ -127,12 +162,53 @@ def save_config(cfg):
         json.dump(cfg, f, indent=2, ensure_ascii=False)
 
 
+class ScrollableFrame(tk.Frame):
+    """Conteneur vertical defilable a la molette pour eviter tout ecrasement sur petit ecran."""
+    def __init__(self, parent, bg=BG):
+        super().__init__(parent, bg=bg)
+        self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0)
+        self.vsb = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.inner = tk.Frame(self.canvas, bg=bg)
+
+        self.inner.bind(
+            "<Configure>",
+            lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")),
+        )
+        self._win_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.canvas.configure(yscrollcommand=self.vsb.set)
+        self.canvas.bind(
+            "<Configure>",
+            lambda e: self.canvas.itemconfigure(self._win_id, width=e.width),
+        )
+
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.vsb.pack(side="right", fill="y")
+
+        self.canvas.bind("<Enter>", self._bind_wheel)
+        self.canvas.bind("<Leave>", self._unbind_wheel)
+
+    def _bind_wheel(self, _event=None):
+        self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
+
+    def _unbind_wheel(self, _event=None):
+        self.canvas.unbind_all("<MouseWheel>")
+
+    def _on_mousewheel(self, event):
+        # Ne pas voler la molette si le curseur survole une zone de texte autonome
+        w = event.widget
+        if isinstance(w, tk.Text):
+            return
+        bbox = self.canvas.bbox("all")
+        if bbox and (bbox[3] - bbox[1]) > self.canvas.winfo_height():
+            self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+
 class CoopLauncherApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("SkyrimNet Together — Lanceur Coop JDR")
-        self.root.geometry("940x760")
-        self.root.minsize(840, 680)
+        self.root.geometry("1040x820")
+        self.root.minsize(920, 700)
         self.root.configure(bg=BG)
 
         self.cfg = load_config()
@@ -175,89 +251,208 @@ class CoopLauncherApp:
             style.theme_use("clam")
         except Exception:
             pass
-        style.configure("TNotebook", background=BG, borderwidth=0)
+        style.configure("TNotebook", background=BG, borderwidth=0, tabmargins=(2, 6, 2, 0))
         style.configure(
             "TNotebook.Tab",
             background=CARD,
             foreground=MUTED,
-            padding=(16, 8),
+            padding=(18, 10),
+            borderwidth=0,
             font=("Segoe UI", 10, "bold"),
         )
         style.map(
             "TNotebook.Tab",
-            background=[("selected", ACCENT)],
-            foreground=[("selected", "#ffffff")],
+            background=[("selected", ACCENT), ("active", BTN_DARK)],
+            foreground=[("selected", "#ffffff"), ("active", FG)],
         )
-        style.configure("TFrame", background=BG)
-        style.configure("Card.TFrame", background=CARD)
-        style.configure("TLabel", background=CARD, foreground=FG, font=("Segoe UI", 10))
-        style.configure("Title.TLabel", background=BG, foreground="#93c5fd", font=("Segoe UI", 16, "bold"))
-        style.configure("H2.TLabel", background=CARD, foreground="#bfdbfe", font=("Segoe UI", 11, "bold"))
-        style.configure("Muted.TLabel", background=CARD, foreground=MUTED, font=("Segoe UI", 9))
+        style.configure(
+            "TCombobox",
+            fieldbackground=INPUT_BG,
+            background=BTN_DARK,
+            foreground=FG,
+            arrowcolor=FG,
+            bordercolor=BORDER,
+            lightcolor=BORDER,
+            darkcolor=BORDER,
+            padding=5,
+        )
+        style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", INPUT_BG)],
+            foreground=[("readonly", FG)],
+            selectbackground=[("readonly", ACCENT)],
+            selectforeground=[("readonly", "#ffffff")],
+        )
+        style.configure(
+            "Vertical.TScrollbar",
+            background=BTN_DARK,
+            troughcolor=BG,
+            bordercolor=BG,
+            arrowcolor=MUTED,
+        )
+        self.root.option_add("*TCombobox*Listbox.background", INPUT_BG)
+        self.root.option_add("*TCombobox*Listbox.foreground", FG)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
+        self.root.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
 
-    def _make_btn(self, parent, text, cmd, bg=ACCENT, fg="#ffffff", width=None):
+    # ---------------- UI HELPERS ----------------
+    def _make_card(self, parent, title=None, subtitle=None, bg=CARD, border=BORDER, padx=16, pady=14):
+        card = tk.Frame(
+            parent,
+            bg=bg,
+            padx=padx,
+            pady=pady,
+            highlightthickness=1,
+            highlightbackground=border,
+        )
+        if title:
+            hdr = tk.Frame(card, bg=bg)
+            hdr.pack(fill="x", pady=(0, 8 if not subtitle else 2))
+            tk.Label(
+                hdr,
+                text=title,
+                bg=bg,
+                fg=SECTION_FG,
+                font=("Segoe UI", 11, "bold"),
+            ).pack(side="left")
+            if subtitle:
+                tk.Label(
+                    card,
+                    text=subtitle,
+                    bg=bg,
+                    fg=MUTED,
+                    font=("Segoe UI", 9),
+                    anchor="w",
+                    justify="left",
+                ).pack(fill="x", pady=(0, 8))
+        return card
+
+    def _make_btn(self, parent, text, cmd, bg=ACCENT, hover=None, fg="#ffffff", width=None, pady=7, padx=13, font_size=10):
+        hover_map = {
+            ACCENT: ACCENT_HOVER,
+            BTN_DARK: BTN_DARK_HOVER,
+            GREEN: GREEN_HOVER,
+            RED: RED_HOVER,
+            PURPLE: PURPLE_HOVER,
+            CYAN: CYAN_HOVER,
+            BRONZE: BRONZE_HOVER,
+        }
+        hcol = hover or hover_map.get(bg, bg)
         b = tk.Button(
             parent,
             text=text,
             command=cmd,
             bg=bg,
             fg=fg,
-            activebackground=bg,
+            activebackground=hcol,
             activeforeground=fg,
             relief="flat",
-            font=("Segoe UI", 10, "bold"),
-            padx=12,
-            pady=6,
+            bd=0,
+            font=("Segoe UI", font_size, "bold"),
+            padx=padx,
+            pady=pady,
             cursor="hand2",
         )
         if width:
             b.configure(width=width)
+
+        def _on_enter(_e):
+            if str(b.cget("state")) != "disabled":
+                b._base_bg = b.cget("bg")
+                b.configure(bg=hover_map.get(b._base_bg, hcol))
+
+        def _on_leave(_e):
+            if hasattr(b, "_base_bg") and str(b.cget("state")) != "disabled":
+                # Preserve dynamic state changes (e.g. Start/Stop button)
+                if b.cget("bg") in (hcol, hover_map.get(b._base_bg, hcol)):
+                    b.configure(bg=b._base_bg)
+
+        b.bind("<Enter>", _on_enter)
+        b.bind("<Leave>", _on_leave)
         return b
 
-    def _make_entry(self, parent, width=40):
-        return tk.Entry(
-            parent,
+    def _make_entry(self, parent, width=40, show=None):
+        kw = dict(
             bg=INPUT_BG,
             fg=FG,
             insertbackground=FG,
             relief="flat",
+            bd=4,
             highlightthickness=1,
-            highlightbackground="#374151",
-            highlightcolor=ACCENT,
+            highlightbackground=BORDER,
+            highlightcolor=BORDER_ACCENT,
             font=("Segoe UI", 10),
             width=width,
         )
+        if show:
+            kw["show"] = show
+        return tk.Entry(parent, **kw)
 
+    def _labeled_field(self, parent, label_text, bg=CARD, side="left", padx=(0, 10), expand=False, fill=None):
+        col = tk.Frame(parent, bg=bg)
+        col.pack(side=side, padx=padx, expand=expand, fill=fill or ("x" if expand else "none"))
+        tk.Label(col, text=label_text, bg=bg, fg=MUTED, font=("Segoe UI", 8, "bold")).pack(anchor="w", pady=(0, 2))
+        return col
+
+    def _make_badge(self, parent, text, color):
+        lbl = tk.Label(
+            parent,
+            text="●  " + text,
+            bg=CARD,
+            fg=color,
+            font=("Segoe UI", 9, "bold"),
+            padx=11,
+            pady=5,
+            highlightthickness=1,
+            highlightbackground=BORDER,
+        )
+        lbl.pack(side="left", padx=4)
+        return lbl
+
+    # ---------------- ROOT LAYOUT ----------------
     def _build_ui(self):
-        # Header
-        hdr = tk.Frame(self.root, bg=BG, padx=16, pady=12)
+        # Bandeau superieur avec titre + pastilles d'etat en direct
+        hdr_wrap = tk.Frame(self.root, bg=HEADER_BG, highlightthickness=1, highlightbackground=BORDER)
+        hdr_wrap.pack(fill="x")
+        hdr = tk.Frame(hdr_wrap, bg=HEADER_BG, padx=20, pady=12)
         hdr.pack(fill="x")
-        tk.Label(
-            hdr,
-            text="SkyrimNet Together — Lanceur Coop JDR",
-            bg=BG,
-            fg="#93c5fd",
-            font=("Segoe UI", 16, "bold"),
-        ).pack(side="left")
 
-        badges = tk.Frame(hdr, bg=BG)
+        title_col = tk.Frame(hdr, bg=HEADER_BG)
+        title_col.pack(side="left")
+        tk.Label(
+            title_col,
+            text="🐉  SkyrimNet Together — Coop JDR",
+            bg=HEADER_BG,
+            fg=TITLE_FG,
+            font=("Segoe UI", 15, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            title_col,
+            text="Pont vocal PocketTTS, mémoire IA partagée, dés d20 & Maître du Jeu",
+            bg=HEADER_BG,
+            fg=MUTED,
+            font=("Segoe UI", 9),
+        ).pack(anchor="w")
+
+        badges = tk.Frame(hdr, bg=HEADER_BG)
         badges.pack(side="right")
         self.badge_bridge = self._make_badge(badges, "Passerelle :8765", RED)
+        self.badge_relay = self._make_badge(badges, "Salon V2 : —", MUTED)
         self.badge_sn = self._make_badge(badges, "SkyrimNet :8080", RED)
-        self.badge_players = self._make_badge(badges, "Joueurs: 0", MUTED)
+        self.badge_players = self._make_badge(badges, "Joueurs : 0", MUTED)
 
-        # Tabs
+        # Onglets principaux
         self.nb = ttk.Notebook(self.root)
-        self.nb.pack(fill="both", expand=True, padx=14, pady=(0, 14))
+        self.nb.pack(fill="both", expand=True, padx=16, pady=(6, 14))
 
         self.tab_dash = tk.Frame(self.nb, bg=BG)
         self.tab_cfg = tk.Frame(self.nb, bg=BG)
         self.tab_jdr = tk.Frame(self.nb, bg=BG)
         self.tab_mj = tk.Frame(self.nb, bg=BG)
 
-        self.nb.add(self.tab_dash, text="  Tableau de Bord  ")
-        self.nb.add(self.tab_cfg, text="  Configuration & Réseau  ")
-        self.nb.add(self.tab_jdr, text="  JDR & Dés  ")
+        self.nb.add(self.tab_dash, text="  🏠 Tableau de Bord  ")
+        self.nb.add(self.tab_cfg, text="  ⚙ Configuration & Voix  ")
+        self.nb.add(self.tab_jdr, text="  🎲 Table JDR & Dés  ")
         self.nb.add(self.tab_mj, text="  🧙 Maître du Jeu IA  ")
 
         self._build_tab_dashboard()
@@ -265,348 +460,684 @@ class CoopLauncherApp:
         self._build_tab_jdr()
         self._build_tab_mj_ai()
 
-    def _make_badge(self, parent, text, color):
-        lbl = tk.Label(
-            parent,
-            text="● " + text,
-            bg=CARD,
-            fg=color,
-            font=("Segoe UI", 9, "bold"),
-            padx=10,
-            pady=4,
-        )
-        lbl.pack(side="left", padx=4)
-        return lbl
-
     # ---------------- TAB 1 : DASHBOARD ----------------
     def _build_tab_dashboard(self):
         p = self.tab_dash
-        top = tk.Frame(p, bg=CARD, padx=16, pady=14)
-        top.pack(fill="x", padx=8, pady=8)
 
-        tk.Label(top, text="Contrôle de la Passerelle", bg=CARD, fg="#bfdbfe", font=("Segoe UI", 12, "bold")).pack(anchor="w")
-        btn_row = tk.Frame(top, bg=CARD)
-        btn_row.pack(fill="x", pady=(10, 4))
+        # 1. Carte Hero : Controle principal + actions rapides bien separees
+        top = self._make_card(p, padx=18, pady=14)
+        top.pack(fill="x", padx=6, pady=(10, 8))
 
-        self.btn_toggle_daemon = self._make_btn(btn_row, "▶  DÉMARRER LA PASSERELLE", self.toggle_daemon, bg=GREEN)
-        self.btn_toggle_daemon.pack(side="left", padx=(0, 8))
+        ctrl_row = tk.Frame(top, bg=CARD)
+        ctrl_row.pack(fill="x")
 
-        self._make_btn(btn_row, "🌐 Dashboard (:8765)", lambda: webbrowser.open(f"http://127.0.0.1:{self.cfg.get('listen_port', 8765)}"), bg="#374151").pack(side="left", padx=4)
-        self._make_btn(btn_row, "🧠 SkyrimNet (:8080)", lambda: webbrowser.open(self.cfg.get("skyrimnet_url", "http://127.0.0.1:8080")), bg="#374151").pack(side="left", padx=4)
-        self._make_btn(btn_row, "🔌 Tester amis", self.test_peers_async, bg=ACCENT).pack(side="left", padx=4)
-        self._make_btn(btn_row, "🔄 MAJ GitHub", self.update_from_github_async, bg="#0891b2").pack(side="left", padx=4)
+        left_hero = tk.Frame(ctrl_row, bg=CARD)
+        left_hero.pack(side="left")
+        self.btn_toggle_daemon = self._make_btn(
+            left_hero,
+            "▶   DÉMARRER LA PASSERELLE",
+            self.toggle_daemon,
+            bg=GREEN,
+            padx=20,
+            pady=10,
+            font_size=11,
+        )
+        self.btn_toggle_daemon.pack(side="left", padx=(0, 12))
+        self._make_btn(left_hero, "🔌 Tester Salon / Amis", self.test_peers_async, bg=ACCENT, pady=9).pack(side="left", padx=4)
+        self._make_btn(left_hero, "🔄 MAJ GitHub", self.update_from_github_async, bg=CYAN, pady=9).pack(side="left", padx=4)
 
-        self.lbl_peer_test = tk.Label(top, text="", bg=CARD, fg=MUTED, font=("Segoe UI", 9))
-        self.lbl_peer_test.pack(anchor="w", pady=(6, 0))
+        right_links = tk.Frame(ctrl_row, bg=CARD)
+        right_links.pack(side="right")
+        self._make_btn(
+            right_links,
+            "🌐 Web :8765",
+            lambda: webbrowser.open(f"http://127.0.0.1:{self.cfg.get('listen_port', 8765)}"),
+            bg=BTN_DARK,
+            pady=8,
+            padx=10,
+            font_size=9,
+        ).pack(side="left", padx=3)
+        self._make_btn(
+            right_links,
+            "🧠 SkyrimNet",
+            lambda: webbrowser.open(self.cfg.get("skyrimnet_url", "http://127.0.0.1:8080")),
+            bg=BTN_DARK,
+            pady=8,
+            padx=10,
+            font_size=9,
+        ).pack(side="left", padx=(3, 0))
 
-        # Live players card
-        pl_card = tk.Frame(p, bg=CARD, padx=16, pady=12)
-        pl_card.pack(fill="x", padx=8, pady=(0, 8))
-        tk.Label(pl_card, text="Joueurs détectés en jeu (Skyrim Together)", bg=CARD, fg="#bfdbfe", font=("Segoe UI", 11, "bold")).pack(anchor="w")
+        self.lbl_peer_test = tk.Label(
+            top,
+            text="Astuce : vérifie tes réglages dans « Configuration & Voix », puis démarre la passerelle avant ou pendant le jeu.",
+            bg=CARD,
+            fg=MUTED,
+            font=("Segoe UI", 9),
+            anchor="w",
+        )
+        self.lbl_peer_test.pack(fill="x", pady=(10, 0))
+
+        # 2. Grille 2 colonnes : Joueurs en jeu | Etat du Salon & Voix recues
+        mid = tk.Frame(p, bg=BG)
+        mid.pack(fill="x", padx=6, pady=(0, 8))
+        mid.columnconfigure(0, weight=1, uniform="dash_cols")
+        mid.columnconfigure(1, weight=1, uniform="dash_cols")
+
+        pl_card = self._make_card(mid, title="👥  Joueurs détectés dans Skyrim Together", padx=16, pady=12)
+        pl_card.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
         self.lbl_live_players = tk.Label(
             pl_card,
-            text="En attente du jeu...",
+            text="En attente du lancement de Skyrim...",
             bg=INPUT_BG,
             fg=FG,
             justify="left",
-            anchor="w",
+            anchor="nw",
             font=("Consolas", 10),
+            padx=12,
+            pady=10,
+            height=3,
+            highlightthickness=1,
+            highlightbackground=BORDER,
+        )
+        self.lbl_live_players.pack(fill="both", expand=True)
+
+        net_card = self._make_card(mid, title="🌐  Salon Coop & Voix Custom actives", padx=16, pady=12)
+        net_card.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
+        self.lbl_network_summary = tk.Label(
+            net_card,
+            text="Passerelle arrêtée.",
+            bg=INPUT_BG,
+            fg=FG,
+            justify="left",
+            anchor="nw",
+            font=("Consolas", 10),
+            padx=12,
+            pady=10,
+            height=3,
+            highlightthickness=1,
+            highlightbackground=BORDER,
+        )
+        self.lbl_network_summary.pack(fill="both", expand=True)
+
+        # 3. Journal en direct colorise + bouton Effacer
+        log_card = self._make_card(p, padx=16, pady=12)
+        log_card.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+        log_hdr = tk.Frame(log_card, bg=CARD)
+        log_hdr.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            log_hdr,
+            text="📜  Journal d'activité en direct",
+            bg=CARD,
+            fg=SECTION_FG,
+            font=("Segoe UI", 11, "bold"),
+        ).pack(side="left")
+        self._make_btn(
+            log_hdr,
+            "🧹 Effacer",
+            lambda: self.log_box.delete("1.0", "end"),
+            bg=BTN_DARK,
+            pady=3,
+            padx=10,
+            font_size=9,
+        ).pack(side="right")
+
+        self.log_box = scrolledtext.ScrolledText(
+            log_card,
+            bg=INPUT_BG,
+            fg="#cbd5e1",
+            font=("Consolas", 9),
+            relief="flat",
             padx=10,
             pady=8,
+            height=12,
+            highlightthickness=1,
+            highlightbackground=BORDER,
         )
-        self.lbl_live_players.pack(fill="x", pady=(6, 0))
+        self.log_box.pack(fill="both", expand=True)
+        self.log_box.tag_config("ts", foreground="#64748b")
+        self.log_box.tag_config("ok", foreground="#34d399")
+        self.log_box.tag_config("err", foreground="#f87171")
+        self.log_box.tag_config("chat", foreground="#93c5fd")
+        self.log_box.tag_config("warn", foreground="#fbbf24")
+        self._log("Lanceur prêt. Clique sur « DÉMARRER LA PASSERELLE » pour rejoindre ton salon JDR.")
 
-        # Logs card
-        log_card = tk.Frame(p, bg=CARD, padx=16, pady=12)
-        log_card.pack(fill="both", expand=True, padx=8, pady=(0, 8))
-        tk.Label(log_card, text="Journal de la Passerelle en direct", bg=CARD, fg="#bfdbfe", font=("Segoe UI", 11, "bold")).pack(anchor="w")
-        self.log_box = scrolledtext.ScrolledText(
-            log_card, bg=INPUT_BG, fg="#d1d5db", font=("Consolas", 9), relief="flat", height=12
-        )
-        self.log_box.pack(fill="both", expand=True, pady=(6, 0))
-        self._log("Lanceur prêt. Clique sur 'DÉMARRER LA PASSERELLE' (ou configure tes IP dans l'onglet Configuration).")
-
-    # ---------------- TAB 2 : CONFIG & RESEAU ----------------
+    # ---------------- TAB 2 : CONFIG & VOIX ----------------
     def _build_tab_config(self):
         p = self.tab_cfg
 
-        # IPs card
-        ip_card = tk.Frame(p, bg=CARD, padx=16, pady=12)
-        ip_card.pack(fill="x", padx=8, pady=8)
-        tk.Label(ip_card, text="Tes adresses IP (à donner à tes amis)", bg=CARD, fg="#bfdbfe", font=("Segoe UI", 11, "bold")).pack(anchor="w")
-        lan_ip, ts_ip = detect_local_ips()
-        ip_row = tk.Frame(ip_card, bg=CARD)
-        ip_row.pack(fill="x", pady=(6, 0))
+        # Barre de sauvegarde fixe en bas (toujours visible sans scroller !)
+        footer = tk.Frame(p, bg=HEADER_BG, padx=16, pady=10, highlightthickness=1, highlightbackground=BORDER)
+        footer.pack(side="bottom", fill="x", padx=6, pady=(4, 6))
+        self._make_btn(
+            footer,
+            "💾   ENREGISTRER & APPLIQUER LA CONFIGURATION",
+            self.save_ui_config,
+            bg=GREEN,
+            padx=20,
+            pady=8,
+            font_size=10,
+        ).pack(side="left")
+        self.lbl_save_hint = tk.Label(
+            footer,
+            text="Redémarre automatiquement la passerelle si elle est déjà en cours.",
+            bg=HEADER_BG,
+            fg=MUTED,
+            font=("Segoe UI", 9),
+        )
+        self.lbl_save_hint.pack(side="left", padx=14)
 
-        tk.Label(ip_row, text=f"IP Locale (LAN) : {lan_ip}", bg=CARD, fg=FG, font=("Consolas", 10)).pack(side="left", padx=(0, 8))
-        self._make_btn(ip_row, "Copier", lambda: self._copy_text(lan_ip), bg="#374151").pack(side="left", padx=(0, 20))
+        # Zone defilable contenant les 3 cartes de configuration claires
+        scroll = ScrollableFrame(p, bg=BG)
+        scroll.pack(side="top", fill="both", expand=True, padx=6, pady=(10, 4))
+        body = scroll.inner
 
-        tk.Label(ip_row, text=f"IP Tailscale : {ts_ip}", bg=CARD, fg=GREEN if ts_ip != "Non installe" else AMBER, font=("Consolas", 10)).pack(side="left", padx=(0, 8))
-        if ts_ip != "Non installe":
-            self._make_btn(ip_row, "Copier", lambda: self._copy_text(ts_ip), bg="#374151").pack(side="left")
+        # --- CARTE 1 : IDENTITE & JEU ---
+        c_id = self._make_card(
+            body,
+            title="1.  👤  Ton Personnage & Dossier Mod Organizer 2",
+            subtitle="Utilise le même prénom que ton personnage dans Skyrim pour que les PNJ et tes amis t'identifient.",
+        )
+        c_id.pack(fill="x", pady=(0, 10))
 
-        # Main settings form
-        form = tk.Frame(p, bg=CARD, padx=16, pady=12)
-        form.pack(fill="both", expand=True, padx=8, pady=(0, 8))
-        tk.Label(form, text="Paramètres Coop & JDR", bg=CARD, fg="#bfdbfe", font=("Segoe UI", 11, "bold")).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+        r_id1 = tk.Frame(c_id, bg=CARD)
+        r_id1.pack(fill="x", pady=(0, 10))
 
-        tk.Label(form, text="Mode de transport :", bg=CARD, fg=FG).grid(row=1, column=0, sticky="w", pady=3)
-        self.var_transport = tk.StringVar(value="p2p")
-        t_frame = tk.Frame(form, bg=CARD)
-        t_frame.grid(row=1, column=1, sticky="w", pady=3)
-        tk.Radiobutton(t_frame, text="🌐 V2 Serveur Salon JDR (0 IP, 0 Pare-feu, rattrapage auto)", variable=self.var_transport, value="relay", bg=CARD, fg="#93c5fd", selectcolor=INPUT_BG, activebackground=CARD, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 10))
-        tk.Radiobutton(t_frame, text="🔗 V1 P2P Direct (Tailscale/LAN)", variable=self.var_transport, value="p2p", bg=CARD, fg=FG, selectcolor=INPUT_BG, activebackground=CARD, font=("Segoe UI", 9)).pack(side="left")
+        f_name = self._labeled_field(r_id1, "NOM DU PERSONNAGE EN JEU", padx=(0, 14))
+        self.ent_name = self._make_entry(f_name, width=24)
+        self.ent_name.pack(anchor="w")
 
-        # Ligne V2 Serveur Salon
-        rel_frame = tk.Frame(form, bg=INPUT_BG, padx=8, pady=5, highlightthickness=1, highlightbackground="#2b3345")
-        rel_frame.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(2, 4))
-        tk.Label(rel_frame, text="URL Serveur V2 :", bg=INPUT_BG, fg=MUTED, font=("Segoe UI", 9)).pack(side="left")
-        self.ent_relay_url = self._make_entry(rel_frame, width=30)
-        self.ent_relay_url.pack(side="left", padx=(4, 10))
-        tk.Label(rel_frame, text="Salon :", bg=INPUT_BG, fg=MUTED, font=("Segoe UI", 9)).pack(side="left")
-        self.ent_relay_room = self._make_entry(rel_frame, width=14)
-        self.ent_relay_room.pack(side="left", padx=(4, 10))
-        tk.Label(rel_frame, text="Mdp :", bg=INPUT_BG, fg=MUTED, font=("Segoe UI", 9)).pack(side="left")
-        self.ent_relay_tok = self._make_entry(rel_frame, width=12)
-        self.ent_relay_tok.pack(side="left", padx=(4, 0))
+        f_ov = self._labeled_field(r_id1, "DOSSIER « OVERWRITE » DE MOD ORGANIZER 2", padx=(0, 0), expand=True, fill="x")
+        ov_row = tk.Frame(f_ov, bg=CARD)
+        ov_row.pack(fill="x")
+        self.ent_overwrite = self._make_entry(ov_row, width=28)
+        self.ent_overwrite.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self._make_btn(ov_row, "📂 Parcourir...", self.browse_overwrite, bg=BTN_DARK, pady=6, font_size=9).pack(side="left")
 
-        # Role & Mode (compact sur 1 ligne)
-        tk.Label(form, text="Rôle & Mode IA :", bg=CARD, fg=FG).grid(row=3, column=0, sticky="w", pady=3)
+        r_id2 = tk.Frame(c_id, bg=CARD)
+        r_id2.pack(fill="x")
+
         self.var_role = tk.StringVar(value="host")
         self.var_mode = tk.StringVar(value="option_a")
-        rm_frame = tk.Frame(form, bg=CARD)
-        rm_frame.grid(row=3, column=1, sticky="w", pady=3)
-        tk.Radiobutton(rm_frame, text="Hôte", variable=self.var_role, value="host", bg=CARD, fg=FG, selectcolor=INPUT_BG, activebackground=CARD).pack(side="left", padx=(0, 6))
-        tk.Radiobutton(rm_frame, text="Client", variable=self.var_role, value="client", bg=CARD, fg=FG, selectcolor=INPUT_BG, activebackground=CARD).pack(side="left", padx=(0, 14))
-        tk.Radiobutton(rm_frame, text="Option A (Chacun SkyrimNet)", variable=self.var_mode, value="option_a", bg=CARD, fg=FG, selectcolor=INPUT_BG, activebackground=CARD).pack(side="left", padx=(0, 8))
-        tk.Radiobutton(rm_frame, text="Option B (Cerveau Unique)", variable=self.var_mode, value="option_b", bg=CARD, fg=FG, selectcolor=INPUT_BG, activebackground=CARD).pack(side="left")
 
-        tk.Label(form, text="Nom de ton perso :", bg=CARD, fg=FG).grid(row=4, column=0, sticky="w", pady=3)
-        self.ent_name = self._make_entry(form, width=36)
-        self.ent_name.grid(row=4, column=1, sticky="w", pady=3)
+        f_role = self._labeled_field(r_id2, "RÔLE DANS LE GROUPE", padx=(0, 28))
+        rr = tk.Frame(f_role, bg=CARD)
+        rr.pack(anchor="w")
+        tk.Radiobutton(
+            rr, text="👑 Hôte", variable=self.var_role, value="host",
+            bg=CARD, fg=FG, selectcolor=INPUT_BG, activebackground=CARD, activeforeground=FG, font=("Segoe UI", 9)
+        ).pack(side="left", padx=(0, 10))
+        tk.Radiobutton(
+            rr, text="🗡 Client", variable=self.var_role, value="client",
+            bg=CARD, fg=FG, selectcolor=INPUT_BG, activebackground=CARD, activeforeground=FG, font=("Segoe UI", 9)
+        ).pack(side="left")
 
-        tk.Label(form, text="IP(s) amis (V1 P2P) :", bg=CARD, fg=FG, justify="left").grid(row=5, column=0, sticky="nw", pady=3)
-        self.txt_peers = tk.Text(form, bg=INPUT_BG, fg=FG, insertbackground=FG, height=2, width=48, relief="flat", highlightthickness=1, highlightbackground="#374151", font=("Consolas", 10))
-        self.txt_peers.grid(row=5, column=1, sticky="w", pady=3)
+        f_mode = self._labeled_field(r_id2, "ARCHITECTURE IA SKYRIMNET", padx=(0, 0))
+        mr = tk.Frame(f_mode, bg=CARD)
+        mr.pack(anchor="w")
+        tk.Radiobutton(
+            mr, text="⚡ Option A — Chacun SkyrimNet (Recommandé)", variable=self.var_mode, value="option_a",
+            bg=CARD, fg=FG, selectcolor=INPUT_BG, activebackground=CARD, activeforeground=FG, font=("Segoe UI", 9)
+        ).pack(side="left", padx=(0, 12))
+        tk.Radiobutton(
+            mr, text="🧠 Option B — Cerveau unique Hôte", variable=self.var_mode, value="option_b",
+            bg=CARD, fg=FG, selectcolor=INPUT_BG, activebackground=CARD, activeforeground=FG, font=("Segoe UI", 9)
+        ).pack(side="left")
 
-        tk.Label(form, text="Dossier MO2 overwrite :", bg=CARD, fg=FG).grid(row=6, column=0, sticky="w", pady=3)
-        ov_frame = tk.Frame(form, bg=CARD)
-        ov_frame.grid(row=6, column=1, sticky="ew", pady=3)
-        self.ent_overwrite = self._make_entry(ov_frame, width=46)
-        self.ent_overwrite.pack(side="left", padx=(0, 6))
-        self._make_btn(ov_frame, "Parcourir...", self.browse_overwrite, bg="#374151").pack(side="left")
+        # --- CARTE 2 : CONNEXION RESEAU (DYNAMIQUE V2 vs V1) ---
+        c_net = self._make_card(
+            body,
+            title="2.  🌐  Connexion Multijoueur entre Amis",
+            subtitle="Choisis comment vos dialogues, voix et souvenirs transitent entre vos PC.",
+        )
+        c_net.pack(fill="x", pady=(0, 10))
 
+        self.var_transport = tk.StringVar(value="relay")
+        mode_bar = tk.Frame(c_net, bg=CARD_SUB, padx=10, pady=8, highlightthickness=1, highlightbackground=BORDER)
+        mode_bar.pack(fill="x", pady=(0, 10))
+        tk.Radiobutton(
+            mode_bar,
+            text="🌐  V2 — Serveur Salon JDR (Recommandé : 0 IP, 0 pare-feu, rattrapage auto)",
+            variable=self.var_transport,
+            value="relay",
+            command=self._refresh_transport_visibility,
+            bg=CARD_SUB,
+            fg=TITLE_FG,
+            selectcolor=INPUT_BG,
+            activebackground=CARD_SUB,
+            activeforeground=TITLE_FG,
+            font=("Segoe UI", 10, "bold"),
+        ).pack(side="left", padx=(0, 20))
+        tk.Radiobutton(
+            mode_bar,
+            text="🔗  V1 — P2P Direct (Tailscale / LAN local)",
+            variable=self.var_transport,
+            value="p2p",
+            command=self._refresh_transport_visibility,
+            bg=CARD_SUB,
+            fg=FG,
+            selectcolor=INPUT_BG,
+            activebackground=CARD_SUB,
+            activeforeground=FG,
+            font=("Segoe UI", 9),
+        ).pack(side="left")
+
+        # Conteneur dynamique pour afficher UNIQUEMENT le panneau du mode choisi
+        self.transport_holder = tk.Frame(c_net, bg=CARD)
+        self.transport_holder.pack(fill="x")
+
+        # Panneau V2 Serveur Salon
+        self.panel_v2 = tk.Frame(
+            self.transport_holder,
+            bg=CARD_SUB,
+            padx=14,
+            pady=12,
+            highlightthickness=1,
+            highlightbackground="#1e3a5f",
+        )
+        v2_row = tk.Frame(self.panel_v2, bg=CARD_SUB)
+        v2_row.pack(fill="x")
+
+        f_rurl = self._labeled_field(v2_row, "URL DU SERVEUR V2 (RENDER OU LOCAL)", bg=CARD_SUB, padx=(0, 10), expand=True, fill="x")
+        self.ent_relay_url = self._make_entry(f_rurl, width=26)
+        self.ent_relay_url.pack(fill="x")
+
+        f_rroom = self._labeled_field(v2_row, "NOM DU SALON COMMUN", bg=CARD_SUB, padx=(0, 10))
+        self.ent_relay_room = self._make_entry(f_rroom, width=18)
+        self.ent_relay_room.pack(anchor="w")
+
+        f_rtok = self._labeled_field(v2_row, "MOT DE PASSE DU SALON", bg=CARD_SUB, padx=(0, 0))
+        self.ent_relay_tok = self._make_entry(f_rtok, width=18)
+        self.ent_relay_tok.pack(anchor="w")
+
+        tk.Label(
+            self.panel_v2,
+            text="✔  Tous les joueurs entrent simplement ces 3 mêmes valeurs. Aucune ouverture de port ni VPN requis.",
+            bg=CARD_SUB,
+            fg=GREEN,
+            font=("Segoe UI", 9),
+        ).pack(anchor="w", pady=(8, 0))
+
+        # Panneau V1 P2P Direct
+        self.panel_v1 = tk.Frame(
+            self.transport_holder,
+            bg=CARD_SUB,
+            padx=14,
+            pady=12,
+            highlightthickness=1,
+            highlightbackground=BORDER,
+        )
+        lan_ip, ts_ip = detect_local_ips()
+        ip_bar = tk.Frame(self.panel_v1, bg=CARD_SUB)
+        ip_bar.pack(fill="x", pady=(0, 8))
+        tk.Label(ip_bar, text=f"Ton IP LAN : {lan_ip}", bg=CARD_SUB, fg=FG, font=("Consolas", 10)).pack(side="left", padx=(0, 6))
+        self._make_btn(ip_bar, "Copier", lambda: self._copy_text(lan_ip), bg=BTN_DARK, pady=3, padx=8, font_size=8).pack(side="left", padx=(0, 18))
+        tk.Label(
+            ip_bar,
+            text=f"Ton IP Tailscale : {ts_ip}",
+            bg=CARD_SUB,
+            fg=GREEN if ts_ip != "Non installe" else AMBER,
+            font=("Consolas", 10),
+        ).pack(side="left", padx=(0, 6))
+        if ts_ip != "Non installe":
+            self._make_btn(ip_bar, "Copier", lambda: self._copy_text(ts_ip), bg=BTN_DARK, pady=3, padx=8, font_size=8).pack(side="left", padx=(0, 18))
+        self._make_btn(
+            ip_bar,
+            "🛡 Ouvrir Pare-feu Windows (:8765)",
+            self.open_firewall,
+            bg=BTN_DARK,
+            pady=4,
+            padx=10,
+            font_size=9,
+        ).pack(side="right")
+
+        p2p_row = tk.Frame(self.panel_v1, bg=CARD_SUB)
+        p2p_row.pack(fill="x")
+        f_peers = self._labeled_field(p2p_row, "IP(S) DE TES AMIS (UNE PAR LIGNE, EX: 100.112.201.27:8765)", bg=CARD_SUB, padx=(0, 12), expand=True, fill="x")
+        self.txt_peers = tk.Text(
+            f_peers,
+            bg=INPUT_BG,
+            fg=FG,
+            insertbackground=FG,
+            height=2,
+            width=42,
+            relief="flat",
+            padx=6,
+            pady=4,
+            highlightthickness=1,
+            highlightbackground=BORDER,
+            font=("Consolas", 10),
+        )
+        self.txt_peers.pack(fill="x")
+
+        f_ptok = self._labeled_field(p2p_row, "JETON DE SÉCURITÉ P2P", bg=CARD_SUB, padx=(0, 0))
+        self.ent_token = self._make_entry(f_ptok, width=20)
+        self.ent_token.pack(anchor="w")
+
+        # --- CARTE 3 : AUDIO POCKETTTS & VOIX CUSTOM ---
+        c_aud = self._make_card(
+            body,
+            title="3.  🎙  Relais Vocal PocketTTS & Ma Voix Custom",
+            subtitle="Écoute en jeu les discussions PNJ de tes amis avec les vraies voix + ta propre voix personnalisée.",
+        )
+        c_aud.pack(fill="x", pady=(0, 6))
+
+        aud_top = tk.Frame(c_aud, bg=CARD)
+        aud_top.pack(fill="x", pady=(0, 10))
         self.var_pockettts = tk.BooleanVar(value=True)
         tk.Checkbutton(
-            form,
-            text="Relais vocal PocketTTS automatique (voix PNJ + voix custom amis sans Discord)",
+            aud_top,
+            text="🔊  Activer l'écoute vocale PocketTTS en jeu (PNJ + amis sans Discord)",
             variable=self.var_pockettts,
             bg=CARD,
             fg=FG,
             selectcolor=INPUT_BG,
             activebackground=CARD,
-            font=("Segoe UI", 9),
-        ).grid(row=7, column=0, columnspan=2, sticky="w", pady=3)
+            activeforeground=FG,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left")
 
-        hear_frame = tk.Frame(form, bg=CARD)
-        hear_frame.grid(row=8, column=0, columnspan=2, sticky="w", pady=2)
-        tk.Label(hear_frame, text="Portée d'écoute (m, 0=illimité) :", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
-        self.ent_hear = self._make_entry(hear_frame, width=6)
-        self.ent_hear.pack(side="left", padx=(0, 14))
-        tk.Label(hear_frame, text="Token P2P :", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
-        self.ent_token = self._make_entry(hear_frame, width=18)
-        self.ent_token.pack(side="left")
+        hear_box = tk.Frame(aud_top, bg=CARD)
+        hear_box.pack(side="right")
+        tk.Label(hear_box, text="Portée (m, 0=partout) :", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
+        self.ent_hear = self._make_entry(hear_box, width=6)
+        self.ent_hear.pack(side="left")
 
-        # --- Bloc Voix Custom (synchronisee automatiquement a tous les amis !) ---
-        v_box = tk.Frame(form, bg=INPUT_BG, padx=10, pady=6, highlightthickness=1, highlightbackground="#2b3345")
-        v_box.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(4, 4))
-        tk.Label(v_box, text="🎙 Ma Voix Custom (envoyée automatiquement à tous mes amis)", bg=INPUT_BG, fg="#93c5fd", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        # Sous-panneau Ma Voix Custom
+        v_box = tk.Frame(c_aud, bg=CARD_SUB, padx=14, pady=10, highlightthickness=1, highlightbackground=BORDER)
+        v_box.pack(fill="x")
 
-        v_r1 = tk.Frame(v_box, bg=INPUT_BG)
-        v_r1.pack(fill="x", pady=(4, 2))
+        v_hdr = tk.Frame(v_box, bg=CARD_SUB)
+        v_hdr.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            v_hdr,
+            text="Ma Voix Custom (synchronisée automatiquement chez tous les membres du salon) :",
+            bg=CARD_SUB,
+            fg=SECTION_FG,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left")
+        v_btns = tk.Frame(v_hdr, bg=CARD_SUB)
+        v_btns.pack(side="right")
+        self._make_btn(v_btns, "🔊 Tester ma voix", self.test_my_voice_ui, bg=PURPLE, pady=4, padx=10, font_size=9).pack(side="left", padx=(0, 6))
+        self._make_btn(v_btns, "📡 Renvoyer aux amis", self.broadcast_my_voice_ui, bg=CYAN, pady=4, padx=10, font_size=9).pack(side="left")
+
+        v_modes = tk.Frame(v_box, bg=CARD_SUB)
+        v_modes.pack(fill="x")
         self.var_vkind = tk.StringVar(value="none")
-        tk.Radiobutton(v_r1, text="Par défaut", variable=self.var_vkind, value="none", bg=INPUT_BG, fg=FG, selectcolor=CARD, activebackground=INPUT_BG).pack(side="left", padx=(0, 10))
-        tk.Radiobutton(v_r1, text="Voix Skyrim :", variable=self.var_vkind, value="preset", bg=INPUT_BG, fg=FG, selectcolor=CARD, activebackground=INPUT_BG).pack(side="left")
+        tk.Radiobutton(
+            v_modes, text="Voix par défaut", variable=self.var_vkind, value="none",
+            command=self._refresh_voice_visibility,
+            bg=CARD_SUB, fg=FG, selectcolor=INPUT_BG, activebackground=CARD_SUB, activeforeground=FG, font=("Segoe UI", 9)
+        ).pack(side="left", padx=(0, 16))
+        tk.Radiobutton(
+            v_modes, text="Voix preset Skyrim", variable=self.var_vkind, value="preset",
+            command=self._refresh_voice_visibility,
+            bg=CARD_SUB, fg=FG, selectcolor=INPUT_BG, activebackground=CARD_SUB, activeforeground=FG, font=("Segoe UI", 9)
+        ).pack(side="left", padx=(0, 16))
+        tk.Radiobutton(
+            v_modes, text="Clonage vocal fichier .wav (5–15 s)", variable=self.var_vkind, value="wav",
+            command=self._refresh_voice_visibility,
+            bg=CARD_SUB, fg=TITLE_FG, selectcolor=INPUT_BG, activebackground=CARD_SUB, activeforeground=TITLE_FG, font=("Segoe UI", 9, "bold")
+        ).pack(side="left")
+
+        self.voice_detail_holder = tk.Frame(v_box, bg=CARD_SUB)
+        self.voice_detail_holder.pack(fill="x", pady=(6, 0))
+
+        self.panel_v_preset = tk.Frame(self.voice_detail_holder, bg=CARD_SUB)
+        tk.Label(self.panel_v_preset, text="Type de voix Skyrim :", bg=CARD_SUB, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(0, 8))
         self.var_vpreset = tk.StringVar(value="maleeventoned")
         ttk.Combobox(
-            v_r1,
+            self.panel_v_preset,
             textvariable=self.var_vpreset,
-            width=18,
+            width=22,
             values=[
                 "maleeventoned", "maleyoungeager", "malebrute", "malekhajiit", "maleargonian",
                 "maleelfhaughty", "maleslycynical", "malecommander", "malenord",
                 "femaleyoungeager", "femaleeventoned", "femalenord", "femalesultry", "dlc1seranavoice",
             ],
-        ).pack(side="left", padx=(4, 14))
-        tk.Radiobutton(v_r1, text="Fichier .wav cloné (5-15 s) :", variable=self.var_vkind, value="wav", bg=INPUT_BG, fg=FG, selectcolor=CARD, activebackground=INPUT_BG).pack(side="left")
+        ).pack(side="left")
 
-        v_r2 = tk.Frame(v_box, bg=INPUT_BG)
-        v_r2.pack(fill="x", pady=(2, 0))
-        self.ent_vwav = self._make_entry(v_r2, width=42)
-        self.ent_vwav.pack(side="left", padx=(0, 6))
-        self._make_btn(v_r2, "📂 Choisir .wav", self.browse_voice_wav, bg="#374151").pack(side="left", padx=(0, 6))
-        self._make_btn(v_r2, "🔊 Tester", self.test_my_voice_ui, bg="#7c3aed").pack(side="left", padx=(0, 6))
-        self._make_btn(v_r2, "📡 Envoyer aux amis", self.broadcast_my_voice_ui, bg="#0891b2").pack(side="left")
+        self.panel_v_wav = tk.Frame(self.voice_detail_holder, bg=CARD_SUB)
+        tk.Label(self.panel_v_wav, text="Extrait .wav :", bg=CARD_SUB, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(0, 8))
+        self.ent_vwav = self._make_entry(self.panel_v_wav, width=28)
+        self.ent_vwav.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self._make_btn(self.panel_v_wav, "📂 Choisir un .wav...", self.browse_voice_wav, bg=BTN_DARK, pady=5, padx=10, font_size=9).pack(side="left")
 
-        act_row = tk.Frame(form, bg=CARD)
-        act_row.grid(row=10, column=0, columnspan=2, sticky="w", pady=(8, 0))
-        self._make_btn(act_row, "💾 Sauvegarder la configuration", self.save_ui_config, bg=GREEN).pack(side="left", padx=(0, 8))
-        self._make_btn(act_row, "🛡 Ouvrir le Pare-feu Windows (port 8765)", self.open_firewall, bg="#4b5563").pack(side="left", padx=4)
+        self._refresh_transport_visibility()
+        self._refresh_voice_visibility()
 
-    # ---------------- TAB 3 : JDR & MJ ----------------
+    def _refresh_transport_visibility(self):
+        if not hasattr(self, "panel_v2"):
+            return
+        self.panel_v2.pack_forget()
+        self.panel_v1.pack_forget()
+        if self.var_transport.get() == "relay":
+            self.panel_v2.pack(fill="x")
+        else:
+            self.panel_v1.pack(fill="x")
+
+    def _refresh_voice_visibility(self):
+        if not hasattr(self, "panel_v_preset"):
+            return
+        self.panel_v_preset.pack_forget()
+        self.panel_v_wav.pack_forget()
+        k = self.var_vkind.get()
+        if k == "preset":
+            self.panel_v_preset.pack(fill="x")
+        elif k == "wav":
+            self.panel_v_wav.pack(fill="x")
+
+    # ---------------- TAB 3 : TABLE JDR & DES ----------------
     def _build_tab_jdr(self):
         p = self.tab_jdr
 
-        # Live chat feed
-        chat_card = tk.Frame(p, bg=CARD, padx=16, pady=8)
-        chat_card.pack(fill="both", expand=True, padx=8, pady=(8, 6))
-        tk.Label(chat_card, text="Fil de discussion du groupe en direct", bg=CARD, fg="#bfdbfe", font=("Segoe UI", 11, "bold")).pack(anchor="w")
-        self.chat_box = scrolledtext.ScrolledText(
-            chat_card, bg=INPUT_BG, fg=FG, font=("Segoe UI", 9), relief="flat", height=7
+        # 1. Fil de discussion JDR en haut (avec couleurs locuteurs)
+        chat_card = self._make_card(
+            p,
+            title="💬  Fil des Dialogues du Groupe en Direct",
+            padx=16,
+            pady=12,
         )
-        self.chat_box.pack(fill="both", expand=True, pady=(4, 0))
+        chat_card.pack(fill="both", expand=True, padx=6, pady=(10, 8))
+        self.chat_box = scrolledtext.ScrolledText(
+            chat_card,
+            bg=INPUT_BG,
+            fg=FG,
+            font=("Segoe UI", 10),
+            relief="flat",
+            padx=10,
+            pady=8,
+            wrap="word",
+            height=4,
+            highlightthickness=1,
+            highlightbackground=BORDER,
+        )
+        self.chat_box.pack(fill="both", expand=True)
+        self.chat_box.tag_config("ts", foreground="#64748b", font=("Consolas", 9))
+        self.chat_box.tag_config("spk", foreground="#60a5fa", font=("Segoe UI", 10, "bold"))
+        self.chat_box.tag_config("arrow", foreground="#64748b")
+        self.chat_box.tag_config("lst", foreground="#fbbf24", font=("Segoe UI", 9, "bold"))
+        self.chat_box.tag_config("roll", foreground="#c084fc", font=("Segoe UI", 10, "bold"))
 
-        # Optional JDR Dice (d20) card
-        dice_card = tk.Frame(p, bg=CARD, padx=14, pady=8)
-        dice_card.pack(fill="x", padx=8, pady=(0, 6))
+        # 2. Grille 2x2 claire pour les 4 outils JDR (chaque champ a son libelle explicite !)
+        grid = tk.Frame(p, bg=BG)
+        grid.pack(fill="x", padx=6, pady=(0, 8))
+        grid.columnconfigure(0, weight=1, uniform="jdr_cols")
+        grid.columnconfigure(1, weight=1, uniform="jdr_cols")
+
+        # (0,0) Jets de des d20
+        dice_card = self._make_card(grid, padx=14, pady=10)
+        dice_card.grid(row=0, column=0, sticky="nsew", padx=(0, 5), pady=(0, 8))
         dhdr = tk.Frame(dice_card, bg=CARD)
-        dhdr.pack(fill="x")
-        tk.Label(dhdr, text="🎲 Jets de dés JDR (facultatif)", bg=CARD, fg="#bfdbfe", font=("Segoe UI", 10, "bold")).pack(side="left")
+        dhdr.pack(fill="x", pady=(0, 6))
+        tk.Label(dhdr, text="🎲  Jet de Dés JDR (d20)", bg=CARD, fg=SECTION_FG, font=("Segoe UI", 10, "bold")).pack(side="left")
         self.var_dice_react = tk.BooleanVar(value=True)
         tk.Checkbutton(
-            dhdr, text="Faire réagir le PNJ au jet", variable=self.var_dice_react,
-            bg=CARD, fg=MUTED, selectcolor=INPUT_BG, activebackground=CARD, font=("Segoe UI", 9)
+            dhdr, text="Faire réagir le PNJ", variable=self.var_dice_react,
+            bg=CARD, fg=MUTED, selectcolor=INPUT_BG, activebackground=CARD, font=("Segoe UI", 8)
         ).pack(side="right")
 
-        drow = tk.Frame(dice_card, bg=CARD)
-        drow.pack(fill="x", pady=(6, 0))
+        dr1 = tk.Frame(dice_card, bg=CARD)
+        dr1.pack(fill="x", pady=(0, 6))
+        f_sk = self._labeled_field(dr1, "COMPÉTENCE", padx=(0, 8))
         self.var_skill = tk.StringVar(value="Persuasion")
         ttk.Combobox(
-            drow, textvariable=self.var_skill, width=13, state="readonly",
+            f_sk, textvariable=self.var_skill, width=12, state="readonly",
             values=["Persuasion", "Intimidation", "Mensonge", "Charme", "Perception", "Discrétion"]
-        ).pack(side="left", padx=(0, 6))
-        self.ent_dice_npc = self._make_entry(drow, width=15)
-        self.ent_dice_npc.insert(0, "Frodnar")
-        self.ent_dice_npc.pack(side="left", padx=(0, 6))
-        tk.Label(drow, text="Bonus:", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(side="left")
-        self.ent_dice_bonus = self._make_entry(drow, width=4)
+        ).pack(anchor="w")
+
+        f_dnpc = self._labeled_field(dr1, "PNJ CIBLE", padx=(0, 8), expand=True, fill="x")
+        self.ent_dice_npc = self._make_entry(f_dnpc, width=10)
+        self.ent_dice_npc.insert(0, "Gerdur")
+        self.ent_dice_npc.pack(fill="x")
+
+        f_dbon = self._labeled_field(dr1, "BONUS", padx=(0, 0))
+        self.ent_dice_bonus = self._make_entry(f_dbon, width=4)
         self.ent_dice_bonus.insert(0, "0")
-        self.ent_dice_bonus.pack(side="left", padx=(2, 6))
-        self.ent_dice_intent = self._make_entry(drow, width=28)
-        self.ent_dice_intent.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        self._make_btn(drow, "🎲 Lancer d20", self.roll_jdr_d20, bg="#7c3aed").pack(side="left")
-        self.lbl_dice_res = tk.Label(dice_card, text="", bg=CARD, fg=AMBER, font=("Segoe UI", 9, "bold"))
-        self.lbl_dice_res.pack(anchor="w", pady=(4, 0))
+        self.ent_dice_bonus.pack(anchor="w")
 
-        # Opinions PNJ par joueur (memes champs que le tableau de bord web)
-        op_card = tk.Frame(p, bg=CARD, padx=14, pady=8)
-        op_card.pack(fill="x", padx=8, pady=(0, 6))
-        tk.Label(op_card, text="⚖ Opinion d'un PNJ par joueur (clé stable UUID)", bg=CARD, fg="#bfdbfe", font=("Segoe UI", 10, "bold")).pack(anchor="w")
-        orow = tk.Frame(op_card, bg=CARD)
-        orow.pack(fill="x", pady=(6, 0))
-        self.ent_op_npc = self._make_entry(orow, width=14)
-        self.ent_op_npc.insert(0, "Hulda")
-        self.ent_op_npc.pack(side="left", padx=(0, 6))
-        self.ent_op_player = self._make_entry(orow, width=12)
+        dr2 = tk.Frame(dice_card, bg=CARD)
+        dr2.pack(fill="x")
+        f_dint = self._labeled_field(dr2, "INTENTION RP (OPTIONNEL)", padx=(0, 8), expand=True, fill="x")
+        self.ent_dice_intent = self._make_entry(f_dint, width=12)
+        self.ent_dice_intent.pack(fill="x")
+        btn_d = tk.Frame(dr2, bg=CARD)
+        btn_d.pack(side="left", anchor="s")
+        self._make_btn(btn_d, "🎲 Lancer d20", self.roll_jdr_d20, bg=PURPLE, pady=5, padx=11, font_size=9).pack()
+
+        self.lbl_dice_res = tk.Label(dice_card, text="", bg=CARD, fg=AMBER, font=("Segoe UI", 9, "bold"), anchor="w")
+        self.lbl_dice_res.pack(fill="x", pady=(4, 0))
+
+        # (0,1) Opinion PNJ par joueur
+        op_card = self._make_card(grid, padx=14, pady=10)
+        op_card.grid(row=0, column=1, sticky="nsew", padx=(5, 0), pady=(0, 8))
+        tk.Label(op_card, text="⚖  Opinion d'un PNJ envers un Joueur", bg=CARD, fg=SECTION_FG, font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(0, 6))
+
+        or1 = tk.Frame(op_card, bg=CARD)
+        or1.pack(fill="x", pady=(0, 6))
+        f_onpc = self._labeled_field(or1, "PNJ", padx=(0, 8), expand=True, fill="x")
+        self.ent_op_npc = self._make_entry(f_onpc, width=10)
+        self.ent_op_npc.insert(0, "Gerdur")
+        self.ent_op_npc.pack(fill="x")
+
+        f_opl = self._labeled_field(or1, "JOUEUR", padx=(0, 8), expand=True, fill="x")
+        self.ent_op_player = self._make_entry(f_opl, width=10)
         self.ent_op_player.insert(0, self.cfg.get("player_name", ""))
-        self.ent_op_player.pack(side="left", padx=(0, 6))
-        tk.Label(orow, text="Δ:", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(side="left")
-        self.ent_op_delta = self._make_entry(orow, width=4)
-        self.ent_op_delta.insert(0, "10")
-        self.ent_op_delta.pack(side="left", padx=(2, 6))
-        self.ent_op_note = self._make_entry(orow, width=26)
-        self.ent_op_note.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        self._make_btn(orow, "⚖ Appliquer", self.send_opinion, bg="#b45309").pack(side="left")
-        self.lbl_op_res = tk.Label(op_card, text="", bg=CARD, fg=AMBER, font=("Segoe UI", 9, "bold"))
-        self.lbl_op_res.pack(anchor="w", pady=(4, 0))
+        self.ent_op_player.pack(fill="x")
 
-        # World Lore + MJ Narrator + MJ Thought row
-        tools = tk.Frame(p, bg=BG)
-        tools.pack(fill="x", padx=8, pady=(0, 6))
+        f_odel = self._labeled_field(or1, "DELTA", padx=(0, 0))
+        self.ent_op_delta = self._make_entry(f_odel, width=4)
+        self.ent_op_delta.insert(0, "+10")
+        self.ent_op_delta.pack(anchor="w")
 
-        # Narrator & Lore card
-        lore_card = tk.Frame(tools, bg=CARD, padx=14, pady=8)
-        lore_card.pack(side="left", fill="both", expand=True, padx=(0, 6))
-        tk.Label(lore_card, text="🎙 Voix du Narrateur MJ / Lore Mondial (tous les PC)", bg=CARD, fg="#bfdbfe", font=("Segoe UI", 10, "bold")).pack(anchor="w")
-        self.ent_lore = self._make_entry(lore_card, width=40)
-        self.ent_lore.pack(fill="x", pady=5)
+        or2 = tk.Frame(op_card, bg=CARD)
+        or2.pack(fill="x")
+        f_onote = self._labeled_field(or2, "RAISON (EX: TOURNÉE PAYÉE)", padx=(0, 8), expand=True, fill="x")
+        self.ent_op_note = self._make_entry(f_onote, width=12)
+        self.ent_op_note.pack(fill="x")
+        btn_o = tk.Frame(or2, bg=CARD)
+        btn_o.pack(side="left", anchor="s")
+        self._make_btn(btn_o, "⚖ Appliquer", self.send_opinion, bg=BRONZE, pady=5, padx=11, font_size=9).pack()
+
+        self.lbl_op_res = tk.Label(op_card, text="", bg=CARD, fg=AMBER, font=("Segoe UI", 9, "bold"), anchor="w")
+        self.lbl_op_res.pack(fill="x", pady=(4, 0))
+
+        # (1,0) Narrateur & Lore Mondial
+        lore_card = self._make_card(grid, padx=14, pady=10)
+        lore_card.grid(row=1, column=0, sticky="nsew", padx=(0, 5))
+        tk.Label(lore_card, text="🎙  Narrateur MJ / Lore Mondial (tous les PC)", bg=CARD, fg=SECTION_FG, font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(0, 6))
+        f_lore = self._labeled_field(lore_card, "ÉVÉNEMENT OU NARRATION À DIFFUSER", side="top", padx=(0, 0), expand=False, fill="x")
+        self.ent_lore = self._make_entry(f_lore, width=16)
+        self.ent_lore.pack(fill="x")
         lbtns = tk.Frame(lore_card, bg=CARD)
-        lbtns.pack(fill="x")
-        self._make_btn(lbtns, "🎙 Narrateur (Voix + HUD)", self.send_mj_narrate, bg="#0891b2").pack(side="left", padx=(0, 6))
-        self._make_btn(lbtns, "📜 Lore seul", self.send_world_lore, bg=GREEN).pack(side="left")
+        lbtns.pack(fill="x", pady=(8, 0))
+        self._make_btn(lbtns, "🎙 Narrateur (Voix + Écran)", self.send_mj_narrate, bg=CYAN, pady=5, padx=10, font_size=9).pack(side="left", padx=(0, 6))
+        self._make_btn(lbtns, "📜 Lore seul", self.send_world_lore, bg=GREEN, pady=5, padx=10, font_size=9).pack(side="left")
 
-        # MJ Thought card
-        mj_card = tk.Frame(tools, bg=CARD, padx=14, pady=8)
-        mj_card.pack(side="left", fill="both", expand=True, padx=(6, 0))
-        tk.Label(mj_card, text="✨ Maître du Jeu — Pensée secrète PNJ", bg=CARD, fg="#bfdbfe", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        # (1,1) Pensee secrete PNJ
+        mj_card = self._make_card(grid, padx=14, pady=10)
+        mj_card.grid(row=1, column=1, sticky="nsew", padx=(5, 0))
+        tk.Label(mj_card, text="✨  Souffler une Pensée Secrète à un PNJ", bg=CARD, fg=SECTION_FG, font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(0, 6))
         mrow = tk.Frame(mj_card, bg=CARD)
-        mrow.pack(fill="x", pady=5)
-        self.ent_mj_npc = self._make_entry(mrow, width=14)
-        self.ent_mj_npc.insert(0, "Frodnar")
-        self.ent_mj_npc.pack(side="left", padx=(0, 6))
-        self.ent_mj_thought = self._make_entry(mrow, width=26)
-        self.ent_mj_thought.pack(side="left", fill="x", expand=True)
-        self._make_btn(mj_card, "✨ Injecter pensée IA", self.send_mj_thought, bg=ACCENT).pack(anchor="w")
+        mrow.pack(fill="x")
+        f_mnpc = self._labeled_field(mrow, "PNJ CIBLE", padx=(0, 8))
+        self.ent_mj_npc = self._make_entry(f_mnpc, width=11)
+        self.ent_mj_npc.insert(0, "Gerdur")
+        self.ent_mj_npc.pack(anchor="w")
 
-        # Option B talk bar
-        optb = tk.Frame(p, bg=CARD, padx=14, pady=10)
-        optb.pack(fill="x", padx=8, pady=(0, 8))
-        tk.Label(optb, text="Parler à un PNJ (Relais Option B)", bg=CARD, fg="#bfdbfe", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        f_mth = self._labeled_field(mrow, "IDÉE OU INTENTION SECRÈTE", padx=(0, 0), expand=True, fill="x")
+        self.ent_mj_thought = self._make_entry(f_mth, width=12)
+        self.ent_mj_thought.pack(fill="x")
+
+        mbtns = tk.Frame(mj_card, bg=CARD)
+        mbtns.pack(fill="x", pady=(8, 0))
+        self._make_btn(mbtns, "✨ Injecter la pensée dans le PNJ", self.send_mj_thought, bg=ACCENT, pady=5, padx=11, font_size=9).pack(side="left")
+
+        # 3. Barre Option B discrete en bas (pack side=bottom pour ne jamais etre tronquee)
+        optb = self._make_card(p, padx=14, pady=8)
+        optb.pack(side="bottom", fill="x", padx=6, pady=(0, 6))
         row = tk.Frame(optb, bg=CARD)
-        row.pack(fill="x", pady=(6, 0))
-        self.ent_b_sender = self._make_entry(row, width=16)
-        self.ent_b_sender.pack(side="left", padx=(0, 6))
-        self.ent_b_npc = self._make_entry(row, width=16)
-        self.ent_b_npc.insert(0, "Frodnar")
-        self.ent_b_npc.pack(side="left", padx=(0, 6))
-        self.ent_b_msg = self._make_entry(row, width=44)
-        self.ent_b_msg.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        self._make_btn(row, "Envoyer", self.send_optb_talk, bg=ACCENT).pack(side="left")
+        row.pack(fill="x")
+        tk.Label(row, text="🧠 Relais Option B :", bg=CARD, fg=MUTED, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
+        tk.Label(row, text="De :", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(side="left")
+        self.ent_b_sender = self._make_entry(row, width=10)
+        self.ent_b_sender.pack(side="left", padx=(4, 8))
+        tk.Label(row, text="À PNJ :", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(side="left")
+        self.ent_b_npc = self._make_entry(row, width=10)
+        self.ent_b_npc.insert(0, "Gerdur")
+        self.ent_b_npc.pack(side="left", padx=(4, 8))
+        self.ent_b_msg = self._make_entry(row, width=16)
+        self.ent_b_msg.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self._make_btn(row, "Envoyer", self.send_optb_talk, bg=BTN_DARK, pady=4, padx=12, font_size=9).pack(side="left")
 
     # ---------------- TAB 4 : MAITRE DU JEU IA ----------------
     def _build_tab_mj_ai(self):
         p = self.tab_mj
 
-        top = tk.Frame(p, bg=CARD, padx=14, pady=10)
-        top.pack(fill="x", padx=8, pady=(8, 6))
-        tk.Label(
-            top,
-            text="🧙 Maître du Jeu IA autonome (lit ta partie, influence les PNJ, crée quêtes & secrets sur tous les PC)",
-            bg=CARD,
-            fg="#bfdbfe",
-            font=("Segoe UI", 10, "bold"),
-        ).pack(anchor="w")
+        top = self._make_card(
+            p,
+            title="🧙  Maître du Jeu IA Autonome",
+            subtitle="Lit les PNJ autour de vous et vos derniers dialogues pour orchestrer quêtes, secrets et événements sur tous les PC.",
+            padx=16,
+            pady=12,
+        )
+        top.pack(fill="x", padx=6, pady=(10, 8))
 
         qrow = tk.Frame(top, bg=CARD)
-        qrow.pack(fill="x", pady=(8, 4))
-        self._make_btn(qrow, "🔍 Analyser la partie", self.mj_analyze_game, bg="#374151").pack(side="left", padx=(0, 6))
+        qrow.pack(fill="x", pady=(0, 10))
+        self._make_btn(qrow, "🔍 État de la scène", self.mj_analyze_game, bg=BTN_DARK, pady=6, font_size=9).pack(side="left", padx=(0, 6))
         self._make_btn(
             qrow,
             "🗺 Créer une quête locale",
             lambda: self._mj_quick_order("Crée une quête d'enquête ou d'aventure captivante adaptée au lieu actuel et aux PNJ proches, avec des secrets cachés."),
             bg=ACCENT,
+            pady=6,
+            font_size=9,
         ).pack(side="left", padx=4)
         self._make_btn(
             qrow,
-            "🎭 Intentions secrètes PNJ",
+            "🎭 Secrets & intrigues PNJ",
             lambda: self._mj_quick_order("Mets à jour les PNJ proches : donne-leur des intentions secrètes, alliances ou trahisons possibles selon ce qui vient de se passer."),
-            bg="#7c3aed",
+            bg=PURPLE,
+            pady=6,
+            font_size=9,
         ).pack(side="left", padx=4)
         self._make_btn(
             qrow,
-            "⚡ Déclencher un événement",
+            "⚡ Événement immédiat",
             lambda: self._mj_quick_order("Déclenche un événement imprévu immédiat : pousse un PNJ proche à venir aborder le groupe avec une urgence ou une révélation."),
-            bg="#0891b2",
+            bg=CYAN,
+            pady=6,
+            font_size=9,
         ).pack(side="left", padx=4)
 
-        opt_row = tk.Frame(top, bg=CARD)
-        opt_row.pack(fill="x", pady=(6, 0))
-        tk.Label(opt_row, text="Modèle MJ (OpenRouter) :", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
+        opt_row = tk.Frame(top, bg=CARD_SUB, padx=12, pady=8, highlightthickness=1, highlightbackground=BORDER)
+        opt_row.pack(fill="x")
+        tk.Label(opt_row, text="Modèle OpenRouter :", bg=CARD_SUB, fg=MUTED, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
         self.var_mj_model = tk.StringVar(value=self.cfg.get("mj_model", "deepseek/deepseek-v3.2"))
         ttk.Combobox(
             opt_row,
             textvariable=self.var_mj_model,
-            width=30,
+            width=24,
             values=[
                 "anthropic/claude-sonnet-4",
                 "anthropic/claude-3.7-sonnet",
@@ -619,47 +1150,83 @@ class CoopLauncherApp:
         self.var_mj_nospoiler = tk.BooleanVar(value=True)
         tk.Checkbutton(
             opt_row,
-            text="🙈 Sans Spoiler",
+            text="🙈 Mode Sans Spoiler",
             variable=self.var_mj_nospoiler,
-            bg=CARD,
+            bg=CARD_SUB,
             fg=FG,
             selectcolor=INPUT_BG,
-            activebackground=CARD,
+            activebackground=CARD_SUB,
+            activeforeground=FG,
             font=("Segoe UI", 9),
-        ).pack(side="left", padx=(0, 10))
+        ).pack(side="left", padx=(0, 12))
         self.var_mj_voice = tk.BooleanVar(value=True)
         tk.Checkbutton(
             opt_row,
             text="🎙 Voix Narrateur",
             variable=self.var_mj_voice,
-            bg=CARD,
+            bg=CARD_SUB,
             fg=FG,
             selectcolor=INPUT_BG,
-            activebackground=CARD,
+            activebackground=CARD_SUB,
+            activeforeground=FG,
             font=("Segoe UI", 9),
         ).pack(side="left")
 
-        # Conversation / Journal MJ
-        out_card = tk.Frame(p, bg=CARD, padx=14, pady=10)
-        out_card.pack(fill="both", expand=True, padx=8, pady=(0, 6))
-        tk.Label(out_card, text="Réponses & Actions du Maître du Jeu IA", bg=CARD, fg="#bfdbfe", font=("Segoe UI", 10, "bold")).pack(anchor="w")
-        self.mj_out_box = scrolledtext.ScrolledText(
-            out_card, bg=INPUT_BG, fg=FG, font=("Segoe UI", 10), relief="flat", wrap="word", height=12
-        )
-        self.mj_out_box.pack(fill="both", expand=True, pady=(6, 0))
-        self.mj_out_box.insert("end", "🧙 MJ IA prêt. Donne-moi un ordre ci-dessous (ex: 'Crée une intrigue à Rivebois, certains habitants cachent un secret, ne me spoil pas').\n\n")
-
-        # Input bar
-        inp = tk.Frame(p, bg=CARD, padx=14, pady=10)
-        inp.pack(fill="x", padx=8, pady=(0, 8))
-        self.ent_mj_order = self._make_entry(inp, width=65)
-        self.ent_mj_order.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        # Barre de saisie en bas (pack side=bottom pour rester toujours visible)
+        inp = self._make_card(p, padx=16, pady=10)
+        inp.pack(side="bottom", fill="x", padx=6, pady=(0, 6))
+        tk.Label(inp, text="CONSIGNE LIBRE AU MAÎTRE DU JEU IA", bg=CARD, fg=MUTED, font=("Segoe UI", 8, "bold")).pack(anchor="w", pady=(0, 4))
+        inp_row = tk.Frame(inp, bg=CARD)
+        inp_row.pack(fill="x")
+        self.ent_mj_order = self._make_entry(inp_row, width=65)
+        self.ent_mj_order.pack(side="left", fill="x", expand=True, padx=(0, 10))
         self.ent_mj_order.bind("<Return>", lambda e: self.send_mj_ai_order())
-        self.btn_mj_send = self._make_btn(inp, "▶ Envoyer au MJ IA", self.send_mj_ai_order, bg=GREEN)
+        self.btn_mj_send = self._make_btn(inp_row, "▶  Envoyer au MJ IA", self.send_mj_ai_order, bg=GREEN, padx=16, pady=7)
         self.btn_mj_send.pack(side="left")
 
+        # Journal MJ au centre
+        out_card = self._make_card(p, title="📖  Chronique & Réponses du Maître du Jeu", padx=16, pady=12)
+        out_card.pack(side="top", fill="both", expand=True, padx=6, pady=(0, 8))
+        self.mj_out_box = scrolledtext.ScrolledText(
+            out_card,
+            bg=INPUT_BG,
+            fg=FG,
+            font=("Segoe UI", 10),
+            relief="flat",
+            padx=12,
+            pady=10,
+            wrap="word",
+            height=11,
+            highlightthickness=1,
+            highlightbackground=BORDER,
+        )
+        self.mj_out_box.pack(fill="both", expand=True)
+        self.mj_out_box.tag_config("user", foreground="#93c5fd", font=("Segoe UI", 10, "bold"))
+        self.mj_out_box.tag_config("mj", foreground="#34d399", font=("Segoe UI", 10, "bold"))
+        self.mj_out_box.tag_config("err", foreground="#f87171")
+        self.mj_out_box.tag_config("muted", foreground=MUTED)
+        self.mj_out_box.insert(
+            "end",
+            "🧙 MJ IA prêt.\nDonne-lui une consigne en bas ou utilise un bouton rapide ci-dessus "
+            "(ex: « Crée une intrigue à Rivebois autour de la scierie, sans me spoiler »).\n\n",
+            "muted",
+        )
+
+    # ---------------- MJ LOGIC ----------------
     def _mj_append(self, text):
-        self.mj_out_box.insert("end", text + "\n")
+        tag = None
+        if text.startswith("🧑"):
+            tag = "user"
+        elif text.startswith("🧙"):
+            tag = "mj"
+        elif text.startswith("❌"):
+            tag = "err"
+        elif text.startswith("⏳"):
+            tag = "muted"
+        if tag:
+            self.mj_out_box.insert("end", text + "\n", tag)
+        else:
+            self.mj_out_box.insert("end", text + "\n")
         self.mj_out_box.see("end")
 
     def _mj_quick_order(self, prompt):
@@ -669,6 +1236,7 @@ class CoopLauncherApp:
 
     def mj_analyze_game(self):
         port = self.cfg.get("listen_port", 8765)
+
         def _w():
             try:
                 res = http_post_json(f"http://127.0.0.1:{port}/mj-context", {}, timeout=5.0)
@@ -679,12 +1247,13 @@ class CoopLauncherApp:
                     f"🔍 ÉTAT EN DIRECT DE LA PARTIE :\n"
                     f"  • Joueurs : {c.get('players_live') or 'Jeu non lancé'}\n"
                     f"  • PNJ proches : {npcs}\n"
-                    f"  • Dialogues récents en base : {len(c.get('recent_dialogues', []))} | Souvenirs : {len(c.get('recent_memories', []))}\n"
+                    f"  • Dialogues RP récents : {len(c.get('recent_dialogues', []))} | Souvenirs : {len(c.get('recent_memories', []))}\n"
                     f"  • Bios MJ actives : {bios}\n"
                 )
                 self.root.after(0, self._mj_append, txt)
             except Exception as e:
                 self.root.after(0, self._mj_append, f"❌ Démarre d'abord la passerelle ({e})\n")
+
         threading.Thread(target=_w, daemon=True).start()
 
     def send_mj_ai_order(self):
@@ -715,7 +1284,11 @@ class CoopLauncherApp:
                     msg = f"❌ Erreur MJ IA : {res.get('error', 'Inconnue')}\n"
                 else:
                     ap = res.get("applied", {})
-                    stats = f"[Appliqué sur tous les PC : {ap.get('lore',0)} lore, {ap.get('thoughts',0)} pensées PNJ, {ap.get('bios',0)} bios, quête={'OUI' if ap.get('quest') else 'non'}, narrateur={'OUI' if ap.get('narrator') else 'non'}]"
+                    stats = (
+                        f"   ↳ Appliqué sur tous les PC : {ap.get('lore',0)} lore, "
+                        f"{ap.get('thoughts',0)} pensées PNJ, {ap.get('bios',0)} bios, "
+                        f"quête={'OUI' if ap.get('quest') else 'non'}, narrateur={'OUI' if ap.get('narrator') else 'non'}"
+                    )
                     msg = f"🧙 MJ IA : {res.get('public_summary', '')}\n{stats}\n"
                     if res.get("gm_notes"):
                         msg += f"📋 Notes MJ (spoilers) :\n{res['gm_notes']}\n"
@@ -727,10 +1300,24 @@ class CoopLauncherApp:
 
         threading.Thread(target=_w, daemon=True).start()
 
-    # ---------------- LOGIC ----------------
+    # ---------------- CORE LOGIC ----------------
     def _log(self, msg):
         ts = time.strftime("%H:%M:%S")
-        self.log_box.insert("end", f"[{ts}] {msg}\n")
+        self.log_box.insert("end", f"[{ts}] ", "ts")
+        tag = None
+        low = msg.lower()
+        if "erreur" in low or "[err" in low or "rejetee" in low or "❌" in msg:
+            tag = "err"
+        elif "connecte au salon" in low or "[ready]" in low or "✅" in msg or "sauvegardée" in low:
+            tag = "ok"
+        elif "->" in msg or "[peer" in low or "[local" in low:
+            tag = "chat"
+        elif "reconnexion" in low or "[securite]" in low or "⚠" in msg:
+            tag = "warn"
+        if tag:
+            self.log_box.insert("end", msg + "\n", tag)
+        else:
+            self.log_box.insert("end", msg + "\n")
         self.log_box.see("end")
 
     def _copy_text(self, txt):
@@ -742,11 +1329,13 @@ class CoopLauncherApp:
         if hasattr(self, "var_transport"):
             self.var_transport.set(str(self.cfg.get("transport_mode", "p2p")))
             self.ent_relay_url.delete(0, "end")
-            self.ent_relay_url.insert(0, str(self.cfg.get("relay_url", "http://127.0.0.1:8770")))
+            self.ent_relay_url.insert(0, str(self.cfg.get("relay_url", "https://skyrimnet-coop-relay-v2.onrender.com")))
             self.ent_relay_room.delete(0, "end")
             self.ent_relay_room.insert(0, str(self.cfg.get("relay_room", "tamriel-coop")))
             self.ent_relay_tok.delete(0, "end")
             self.ent_relay_tok.insert(0, str(self.cfg.get("relay_token", self.cfg.get("auth_token", ""))))
+            self._refresh_transport_visibility()
+
         self.var_role.set(self.cfg.get("role", "host"))
         self.var_mode.set(self.cfg.get("sync_mode", "option_a"))
         self.ent_name.delete(0, "end")
@@ -763,7 +1352,6 @@ class CoopLauncherApp:
         self.txt_peers.insert("1.0", "\n".join(peers))
 
         ov = self.cfg.get("skyrimnet_overwrite_dir", "")
-        # Remonte jusqu'au dossier "overwrite" parent pour simplifier l'affichage
         m = re.split(r"\\SKSE\\Plugins\\SkyrimNet$", ov, flags=re.IGNORECASE)
         base_ov = m[0] if len(m) > 1 else ov
         self.ent_overwrite.delete(0, "end")
@@ -787,6 +1375,7 @@ class CoopLauncherApp:
             self.ent_vwav.delete(0, "end")
             if my_v.get("wav_path"):
                 self.ent_vwav.insert(0, my_v["wav_path"])
+            self._refresh_voice_visibility()
 
     def browse_voice_wav(self):
         fp = filedialog.askopenfilename(
@@ -798,6 +1387,7 @@ class CoopLauncherApp:
             self.ent_vwav.delete(0, "end")
             self.ent_vwav.insert(0, fp)
             self.var_vkind.set("wav")
+            self._refresh_voice_visibility()
 
     def _current_ui_voice_profile(self) -> dict:
         k = self.var_vkind.get() if hasattr(self, "var_vkind") else "none"
@@ -849,15 +1439,12 @@ class CoopLauncherApp:
             sn_ov = base_ov
             su_ov = re.sub(r"\\SkyrimNet$", r"\\StorageUtilData", base_ov, flags=re.IGNORECASE)
         elif base_ov:
-            # L'utilisateur choisit souvent la racine MO2 au lieu du dossier "overwrite".
-            # On detecte automatiquement : si <base>\SKSE\Plugins\SkyrimNet n'existe pas mais
-            # <base>\overwrite\SKSE\Plugins\SkyrimNet existe, on ajoute "overwrite".
             cand = os.path.join(base_ov, "SKSE", "Plugins", "SkyrimNet")
             if not os.path.isdir(cand):
                 alt_base = os.path.join(base_ov, "overwrite")
                 alt = os.path.join(alt_base, "SKSE", "Plugins", "SkyrimNet")
                 if os.path.isdir(alt):
-                    self._log("Dossier 'overwrite' detecte automatiquement : " + alt_base)
+                    self._log("Dossier 'overwrite' détecté automatiquement : " + alt_base)
                     base_ov = alt_base
                     cand = alt
             sn_ov = cand
@@ -893,7 +1480,11 @@ class CoopLauncherApp:
 
         save_config(self.cfg)
         self._load_cfg_into_ui()
-        self._log(f"Configuration sauvegardée ({len(peers)} ami(s), mode {self.cfg['sync_mode']}).")
+        self._prewarm_relay_async()
+        mode_lbl = f"Salon V2 '{self.cfg.get('relay_room')}'" if self.cfg.get("transport_mode") == "relay" else f"P2P ({len(peers)} ami(s))"
+        self._log(f"Configuration sauvegardée ({mode_lbl}, {self.cfg['sync_mode']}).")
+        if hasattr(self, "lbl_save_hint"):
+            self.lbl_save_hint.configure(text=f"✅ Enregistré à {time.strftime('%H:%M:%S')} ({mode_lbl})", fg=GREEN)
         if self.daemon_proc and self.daemon_proc.poll() is None:
             self._log("Redémarrage automatique de la passerelle pour appliquer les changements...")
             self.stop_daemon()
@@ -940,7 +1531,8 @@ class CoopLauncherApp:
                 errors="ignore",
                 creationflags=0x08000000,
             )
-            self.btn_toggle_daemon.configure(text="⏹  ARRÊTER LA PASSERELLE", bg=RED)
+            self.btn_toggle_daemon.configure(text="⏹   ARRÊTER LA PASSERELLE", bg=RED, activebackground=RED_HOVER)
+            self.btn_toggle_daemon._base_bg = RED
             self._log("Démarrage de bridge_daemon.py...")
             threading.Thread(target=self._read_daemon_output, daemon=True).start()
         except Exception as e:
@@ -954,7 +1546,8 @@ class CoopLauncherApp:
             except Exception:
                 self.daemon_proc.kill()
         self.daemon_proc = None
-        self.btn_toggle_daemon.configure(text="▶  DÉMARRER LA PASSERELLE", bg=GREEN)
+        self.btn_toggle_daemon.configure(text="▶   DÉMARRER LA PASSERELLE", bg=GREEN, activebackground=GREEN_HOVER)
+        self.btn_toggle_daemon._base_bg = GREEN
         self._log("Passerelle arrêtée.")
 
     def _read_daemon_output(self):
@@ -969,11 +1562,11 @@ class CoopLauncherApp:
                 self.root.after(0, self._log, line)
 
     def test_peers_async(self):
-        self.lbl_peer_test.configure(text="Test en cours...", fg=AMBER)
+        self.lbl_peer_test.configure(text="⏳ Test de connexion en cours...", fg=AMBER)
         threading.Thread(target=self._test_peers_worker, daemon=True).start()
 
     def update_from_github_async(self):
-        self.lbl_peer_test.configure(text="Téléchargement des mises à jour depuis GitHub...", fg=AMBER)
+        self.lbl_peer_test.configure(text="⏳ Téléchargement des mises à jour depuis GitHub...", fg=AMBER)
         threading.Thread(target=self._update_from_github_worker, daemon=True).start()
 
     def _update_from_github_worker(self):
@@ -982,7 +1575,6 @@ class CoopLauncherApp:
             ("src/daemon/bridge_daemon.py", os.path.join(BASE_DIR, "bridge_daemon.py"), "py"),
             ("src/daemon/coop_launcher_gui.py", os.path.join(BASE_DIR, "coop_launcher_gui.py"), "py"),
         ]
-        # Si le lanceur est dans le mod MO2, met aussi a jour SNTB_Controller.pex automatiquement !
         mo2_scripts = os.path.normpath(os.path.join(BASE_DIR, "..", "..", "..", "Scripts"))
         if os.path.isdir(mo2_scripts):
             targets.append(("dist/Scripts/SNTB_Controller.pex", os.path.join(mo2_scripts, "SNTB_Controller.pex"), "pex"))
@@ -1029,7 +1621,7 @@ class CoopLauncherApp:
             rroom = str(self.cfg.get("relay_room", "")).strip().lower()
             rtok = str(self.cfg.get("relay_token") or self.cfg.get("auth_token") or "").strip()
             if not rurl or not rroom:
-                self.root.after(0, lambda: self.lbl_peer_test.configure(text="Renseigne l'URL du Serveur V2 et le nom du Salon.", fg=AMBER))
+                self.root.after(0, lambda: self.lbl_peer_test.configure(text="Renseigne l'URL du Serveur V2 et le nom du Salon dans Configuration.", fg=AMBER))
                 return
             self.root.after(0, lambda: self.lbl_peer_test.configure(text=f"⏳ Connexion au salon '{rroom}' (réveil auto cloud jusqu'à 40s si en veille)...", fg=AMBER))
             try:
@@ -1037,7 +1629,7 @@ class CoopLauncherApp:
                 with urllib.request.urlopen(req, timeout=45.0) as r:
                     j = json.loads(r.read().decode("utf-8", errors="ignore"))
                 members = ", ".join(m.get("player", "?") for m in j.get("online_members", [])) or "aucun autre connecté"
-                txt = f"✅ Salon V2 '{rroom}' OK | En ligne : {members} | {j.get('voices_count',0)} voix, {j.get('overlays_count',0)} bios"
+                txt = f"✅ Salon V2 '{rroom}' actif  |  En ligne : {members}  |  {j.get('voices_count',0)} voix, {j.get('overlays_count',0)} bios"
                 self.root.after(0, lambda: self.lbl_peer_test.configure(text=txt, fg=GREEN))
             except Exception as e:
                 self.root.after(0, lambda err=str(e): self.lbl_peer_test.configure(text=f"❌ Serveur V2 injoignable : {err}", fg=RED))
@@ -1090,7 +1682,7 @@ class CoopLauncherApp:
         npc = self.ent_dice_npc.get().strip()
         intent = self.ent_dice_intent.get().strip()
         try:
-            bonus = int(self.ent_dice_bonus.get().strip() or "0")
+            bonus = int(self.ent_dice_bonus.get().strip().replace("+", "") or "0")
         except ValueError:
             bonus = 0
         try:
@@ -1106,7 +1698,7 @@ class CoopLauncherApp:
             tot = res.get("total", "?")
             raw = res.get("raw_roll", "?")
             col = GREEN if "REUSSITE" in v else RED
-            self.lbl_dice_res.configure(text=f"Résultat ({skill}) : d20={raw} ({'+'+str(bonus) if bonus>=0 else bonus}) → {tot}/20 — {v}", fg=col)
+            self.lbl_dice_res.configure(text=f"🎲 {skill} : d20={raw} ({'+'+str(bonus) if bonus>=0 else bonus}) → {tot}/20 — {v}", fg=col)
             self._log(f"[D20 {skill}] {tot}/20 ({v}) sur {npc or 'Groupe'}")
         except Exception as e:
             messagebox.showerror("Passerelle hors ligne", f"Démarre d'abord la passerelle.\n({e})")
@@ -1118,7 +1710,7 @@ class CoopLauncherApp:
             messagebox.showwarning("Champs manquants", "Renseigne le nom du PNJ et celui du joueur.")
             return
         try:
-            delta = int(self.ent_op_delta.get().strip() or 0)
+            delta = int(self.ent_op_delta.get().strip().replace("+", "") or 0)
         except ValueError:
             delta = 0
         note = self.ent_op_note.get().strip()
@@ -1129,8 +1721,8 @@ class CoopLauncherApp:
                 {"npc": npc, "player": player, "delta": delta, "note": note},
             )
             self.ent_op_note.delete(0, "end")
-            lbl = "Amical" if delta >= 20 else ("Hostile/Mefiant" if delta <= -20 else "ajustee")
-            self.lbl_op_res.configure(text=f"✔ Opinion de {npc} sur {player} {lbl} ({delta:+d})")
+            lbl = "Amical" if delta >= 20 else ("Hostile/Méfiant" if delta <= -20 else "ajustée")
+            self.lbl_op_res.configure(text=f"✔ Opinion de {npc} envers {player} {lbl} ({delta:+d})", fg=GREEN if delta >= 0 else AMBER)
             self._log(f"[OPINION] {npc} -> {player} : {delta:+d} ({note or 'sans raison'})")
         except Exception as e:
             messagebox.showerror("Passerelle hors ligne", f"Démarre d'abord la passerelle.\n({e})")
@@ -1144,7 +1736,7 @@ class CoopLauncherApp:
         try:
             http_post_json(f"http://127.0.0.1:{port}/mj-thought", {"npc": npc, "thought": th})
             self.ent_mj_thought.delete(0, "end")
-            self._log(f"[MJ] Pensée injectée dans {npc} : {th}")
+            self._log(f"[MJ] Pensée secrète injectée dans {npc} : {th}")
         except Exception as e:
             messagebox.showerror("Passerelle hors ligne", f"Démarre d'abord la passerelle.\n({e})")
 
@@ -1192,37 +1784,93 @@ class CoopLauncherApp:
             self.root.after(0, self._update_live_ui, bridge_ok, sn_ok, status_data)
             time.sleep(2.0)
 
+    def _render_chat_history(self, hist: list):
+        sig = json.dumps(hist, ensure_ascii=False)
+        if getattr(self, "_last_chat_sig", None) == sig:
+            return
+        self._last_chat_sig = sig
+        self.chat_box.delete("1.0", "end")
+        if not hist:
+            self.chat_box.insert("end", "En attente de dialogues en jeu...\n", "ts")
+            return
+        for h in hist:
+            ts = h.get("ts", "")
+            spk = str(h.get("speaker", "?"))
+            lst = str(h.get("listener", "?"))
+            txt = str(h.get("text", ""))
+            self.chat_box.insert("end", f"[{ts}] ", "ts")
+            if spk.startswith("D20 "):
+                self.chat_box.insert("end", f"🎲 {spk} ({lst}) : {txt}\n", "roll")
+            else:
+                self.chat_box.insert("end", spk, "spk")
+                self.chat_box.insert("end", " → ", "arrow")
+                self.chat_box.insert("end", f"{lst} : ", "lst")
+                self.chat_box.insert("end", txt + "\n")
+        self.chat_box.see("end")
+
     def _update_live_ui(self, bridge_ok, sn_ok, status_data):
         self.badge_bridge.configure(fg=GREEN if bridge_ok else RED)
         self.badge_sn.configure(fg=GREEN if sn_ok else RED)
 
         if status_data:
+            # Mise a jour pastille Salon V2 / P2P + carte resume reseau
+            tmode = status_data.get("transport_mode", "p2p")
+            rstat = status_data.get("relay_status") or {}
+            fvoices = status_data.get("friend_voices") or {}
+            v_names = sorted({v.get("player") or k for k, v in fvoices.items()})
+            v_str = ", ".join(v_names) if v_names else "Aucune reçue pour l'instant"
+
+            if tmode == "relay":
+                room_nm = rstat.get("room") or self.cfg.get("relay_room", "salon")
+                if rstat.get("connected"):
+                    members = [m.get("player", "?") for m in (rstat.get("online_members") or [])]
+                    m_unique = sorted(set(members))
+                    self.badge_relay.configure(text=f"●  Salon : {room_nm} ({len(m_unique)})", fg=GREEN)
+                    net_txt = (
+                        f"Mode   : Serveur V2 — Salon « {room_nm} » (connecté)\n"
+                        f"Membres: {', '.join(m_unique) if m_unique else status_data.get('player', 'Moi')}\n"
+                        f"Voix   : {v_str}  |  Écoute : {status_data.get('hear_distance_m', 20):g} m"
+                    )
+                else:
+                    err = rstat.get("last_error") or "connexion / réveil en cours..."
+                    self.badge_relay.configure(text=f"●  Salon : {room_nm} (attente)", fg=AMBER)
+                    net_txt = (
+                        f"Mode   : Serveur V2 — Salon « {room_nm} »\n"
+                        f"Statut : {err[:58]}\n"
+                        f"Voix   : {v_str}"
+                    )
+            else:
+                peers = self.cfg.get("peer_urls") or []
+                self.badge_relay.configure(text=f"●  Mode P2P ({len(peers)} IP)", fg=TITLE_FG)
+                net_txt = (
+                    f"Mode   : V1 P2P Direct ({len(peers)} ami(s) configuré(s))\n"
+                    f"Rôle   : {status_data.get('role', 'host')} ({status_data.get('sync_mode', 'option_a')})\n"
+                    f"Voix   : {v_str}  |  Écoute : {status_data.get('hear_distance_m', 20):g} m"
+                )
+            if hasattr(self, "lbl_network_summary"):
+                self.lbl_network_summary.configure(text=net_txt)
+
             if not sn_ok:
-                self.badge_players.configure(text="● Joueurs: 0", fg=MUTED)
-                self.lbl_live_players.configure(text="Skyrim n'est pas lancé (en attente de SkyrimNet :8080)...")
+                self.badge_players.configure(text="●  Joueurs : 0", fg=MUTED)
+                self.lbl_live_players.configure(text="Skyrim n'est pas encore lancé\n(en attente de SkyrimNet sur :8080)...")
             else:
                 pstate = status_data.get("papyrus_live_state", {})
                 live_txt = pstate.get("string", {}).get("live_players", "")
                 rcount = pstate.get("int", {}).get("remote_count", 0)
                 total = (1 if live_txt else 0) + rcount
-                self.badge_players.configure(text=f"● Joueurs: {total}", fg=GREEN if rcount > 0 else AMBER)
-                self.lbl_live_players.configure(text=live_txt if live_txt else "Aucun joueur détecté (charge une partie).")
+                self.badge_players.configure(text=f"●  Joueurs : {total}", fg=GREEN if rcount > 0 else AMBER)
+                self.lbl_live_players.configure(text=live_txt if live_txt else "Aucun personnage chargé (charge ta sauvegarde).")
 
-                # Auto-fill Option B sender with detected remote player
                 m = re.search(r"-\s+([^\(\n]+?)\s+\([^)]*compagnon humain", live_txt)
                 if m and not self.ent_b_sender.get().strip():
                     self.ent_b_sender.insert(0, m.group(1).strip())
 
-            # Update chat feed
-            hist = status_data.get("recent_history", [])
-            lines = [f"[{h.get('ts','')}] {h.get('speaker','?')} → {h.get('listener','?')} : {h.get('text','')}" for h in hist]
-            new_chat = "\n".join(lines) if lines else "En attente de dialogues..."
-            if self.chat_box.get("1.0", "end").strip() != new_chat.strip():
-                self.chat_box.delete("1.0", "end")
-                self.chat_box.insert("1.0", new_chat)
-                self.chat_box.see("end")
+            self._render_chat_history(status_data.get("recent_history", []))
         else:
-            self.badge_players.configure(text="● Joueurs: —", fg=MUTED)
+            self.badge_players.configure(text="●  Joueurs : —", fg=MUTED)
+            self.badge_relay.configure(text="●  Salon V2 : hors ligne", fg=MUTED)
+            if hasattr(self, "lbl_network_summary"):
+                self.lbl_network_summary.configure(text="Passerelle arrêtée.\nClique sur « DÉMARRER LA PASSERELLE » ci-dessus.")
 
     def _on_close(self):
         self.running = False
