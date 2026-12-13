@@ -428,6 +428,14 @@ Int Function NarrateScene(String narrationText, Bool addToLore, String primaryNp
     Return 0
 EndFunction
 
+; Affiche une notification HUD propre en haut a gauche (ex: dons d'or/objets SeverActions)
+Int Function ShowHudNotification(String msg)
+    If msg != ""
+        Debug.Notification(msg)
+    EndIf
+    Return 0
+EndFunction
+
 ; Mode Maitre du Jeu : active/desactive la camera libre
 Int Function ToggleGmFreeCam(Bool enableCam, Float camSpeed)
     MiscUtil.SetFreeCameraState(enableCam, camSpeed)

@@ -549,6 +549,42 @@ def strip_rp_actions_for_tts(text: str) -> str:
     return s
 
 
+def format_item_transfer_notification(etype: str, raw_data: str) -> str:
+    """Transforme les evenements SeverActions (item_given, item_give_failed, item_taken, item_brought)
+    en notification HUD claire en francais, car SeverActions transfere les objets en mode abSilent=true."""
+    et = str(etype or "").strip().lower()
+    if et not in ("item_given", "item_give_failed", "item_taken", "item_brought"):
+        return ""
+    txt = str(raw_data or "").strip().strip('"').strip("'")
+    try:
+        obj = json.loads(raw_data)
+        if isinstance(obj, dict):
+            txt = str(obj.get("content") or obj.get("raw") or txt).strip()
+        elif isinstance(obj, str):
+            txt = obj.strip()
+    except Exception:
+        pass
+    if not txt:
+        return ""
+
+    if et == "item_given":
+        m = re.match(r"^(.+?)\s+gave\s+(.+?)\s+to\s+(.+)$", txt, flags=re.IGNORECASE)
+        if m:
+            return f"[Échange] {m.group(1)} a donné {m.group(2)} à {m.group(3)}"
+        return f"[Échange] {txt}"
+    if et == "item_give_failed":
+        m = re.match(r"^(.+?)\s+couldn't give everything asked for:\s*only\s+(.+?),\s*not\s+(.+)$", txt, flags=re.IGNORECASE)
+        if m:
+            return f"[Échange] {m.group(1)} n'avait que {m.group(2)} sur {m.group(3)}"
+        return f"[Échange] {txt}"
+    if et == "item_brought":
+        m = re.match(r"^(.+?)\s+brought\s+(.+?)\s+to\s+(.+)$", txt, flags=re.IGNORECASE)
+        if m:
+            return f"[Échange] {m.group(1)} a apporté {m.group(2)} à {m.group(3)}"
+        return f"[Échange] {txt}"
+    return f"[Échange] {txt}"
+
+
 def db_watcher_loop(state: CoopState, stop_event: threading.Event):
     cfg = state.cfg
     local_player = cfg["player_name"]
@@ -607,6 +643,11 @@ def db_watcher_loop(state: CoopState, stop_event: threading.Event):
 
                     for eid, etype, edata in rows:
                         last_id = eid
+                        notif = format_item_transfer_notification(etype, edata)
+                        if notif:
+                            print(f"[HUD ECHANGE] {notif}")
+                            call_sntb_async(cfg, "ShowHudNotification", [notif])
+                            continue
                         try:
                             d = json.loads(edata)
                         except Exception:
