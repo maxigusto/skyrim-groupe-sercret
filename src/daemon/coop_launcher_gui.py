@@ -2012,7 +2012,7 @@ class CoopLauncherApp:
         threading.Thread(target=self._update_from_github_worker, daemon=True).start()
 
     def _update_from_github_worker(self):
-        base_url = "https://raw.githubusercontent.com/maxigusto/skyrimnet-coop/main"
+        base_url = "https://raw.githubusercontent.com/maxigusto/skyrim-groupe-sercret/main"
         targets = [
             ("src/daemon/bridge_daemon.py", os.path.join(BASE_DIR, "bridge_daemon.py"), "py"),
             ("src/daemon/coop_launcher_gui.py", os.path.join(BASE_DIR, "coop_launcher_gui.py"), "py"),
