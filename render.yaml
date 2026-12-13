@@ -1,0 +1,8 @@
+services:
+  - type: web
+    name: skyrimnet-coop-relay-v2
+    runtime: python
+    plan: free
+    buildCommand: ""
+    startCommand: "python -u server/relay_server.py"
+    healthCheckPath: /health

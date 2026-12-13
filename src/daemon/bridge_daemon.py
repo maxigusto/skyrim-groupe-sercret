@@ -22,7 +22,9 @@ import sqlite3
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime
 
 try:
@@ -222,7 +224,123 @@ def get_peer_urls(cfg):
     return urls
 
 
+RELAY_CLIENT_ID = f"c_{uuid.uuid4().hex[:10]}"
+RELAY_STATUS = {"mode": "p2p", "connected": False, "room": "", "online_members": [], "last_error": ""}
+
+
+def is_relay_mode(cfg) -> bool:
+    return (
+        str(cfg.get("transport_mode", "p2p")).strip().lower() == "relay"
+        and bool(str(cfg.get("relay_url", "")).strip())
+        and bool(str(cfg.get("relay_room", "")).strip())
+    )
+
+
+def _relay_headers(cfg) -> dict:
+    h = {"Content-Type": "application/json"}
+    tok = str(cfg.get("relay_token") or cfg.get("auth_token") or "").strip()
+    if tok:
+        h["X-Room-Token"] = tok
+    return h
+
+
+def send_via_relay(cfg, endpoint: str, payload: dict) -> bool:
+    base = str(cfg.get("relay_url", "")).strip().rstrip("/")
+    room = urllib.parse.quote(str(cfg.get("relay_room", "")).strip().lower())
+    url = f"{base}/room/{room}/publish"
+    body = json.dumps({
+        "client_id": RELAY_CLIENT_ID,
+        "player": str(cfg.get("player_name", "Aventurier")),
+        "endpoint": endpoint,
+        "payload": payload,
+    }).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=_relay_headers(cfg), method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=8) as r:
+            return r.status == 200
+    except Exception as e:
+        RELAY_STATUS["last_error"] = str(e)
+        return False
+
+
+def _dispatch_relay_event_locally(cfg, endpoint: str, payload: dict):
+    port = int(cfg.get("listen_port", 8765))
+    body_obj = dict(payload)
+    body_obj["_forwarded"] = True
+    body_obj["_is_reply"] = True
+    headers = {"Content-Type": "application/json"}
+    tok = _auth_token(cfg)
+    if tok:
+        headers["X-Coop-Token"] = tok
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}{endpoint}",
+        data=json.dumps(body_obj).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            r.read()
+    except Exception as e:
+        print(f"[RELAY DISPATCH ERR] {endpoint}: {e}")
+
+
+def relay_poll_loop(state: CoopState, stop_event: threading.Event):
+    cfg = state.cfg
+    base = str(cfg.get("relay_url", "")).strip().rstrip("/")
+    room = urllib.parse.quote(str(cfg.get("relay_room", "")).strip().lower())
+    player_q = urllib.parse.quote(str(cfg.get("player_name", "Aventurier")))
+    RELAY_STATUS["mode"] = "relay"
+    RELAY_STATUS["room"] = str(cfg.get("relay_room", "")).strip().lower()
+    since_seq = 0
+    caught_up = False
+    print(f"[RELAY V2] Connexion au salon '{RELAY_STATUS['room']}' sur {base}...")
+
+    while not stop_event.is_set():
+        try:
+            headers = _relay_headers(cfg)
+            if not caught_up:
+                cu_url = f"{base}/room/{room}/catchup?client_id={RELAY_CLIENT_ID}&player={player_q}"
+                req = urllib.request.Request(cu_url, headers=headers)
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    cu = json.loads(r.read().decode("utf-8", errors="ignore"))
+                since_seq = int(cu.get("seq", 0) or 0)
+                RELAY_STATUS["connected"] = True
+                RELAY_STATUS["online_members"] = cu.get("online_members", [])
+                RELAY_STATUS["last_error"] = ""
+                print(f"[RELAY V2] Connecte au salon '{RELAY_STATUS['room']}' (seq={since_seq}, {len(cu.get('voices',[]))} voix, {len(cu.get('overlays',[]))} bios, {len(cu.get('world_lore',[]))} lore)")
+                for v in cu.get("voices") or []:
+                    _dispatch_relay_event_locally(cfg, "/sync-voice", v)
+                for ov in cu.get("overlays") or []:
+                    _dispatch_relay_event_locally(cfg, "/sync-overlay", ov)
+                for lore in cu.get("world_lore") or []:
+                    _dispatch_relay_event_locally(cfg, "/world-lore", {"content": lore})
+                caught_up = True
+                broadcast_my_voice_async(cfg)
+
+            ev_url = f"{base}/room/{room}/events?since={since_seq}&client_id={RELAY_CLIENT_ID}&player={player_q}&timeout=25"
+            req2 = urllib.request.Request(ev_url, headers=headers)
+            with urllib.request.urlopen(req2, timeout=35) as r2:
+                res = json.loads(r2.read().decode("utf-8", errors="ignore"))
+            RELAY_STATUS["connected"] = True
+            RELAY_STATUS["online_members"] = res.get("online_members", [])
+            RELAY_STATUS["last_error"] = ""
+            since_seq = max(since_seq, int(res.get("seq", since_seq) or since_seq))
+            for ev in res.get("events") or []:
+                ep = ev.get("endpoint")
+                pl = ev.get("payload")
+                if ep and isinstance(pl, dict):
+                    _dispatch_relay_event_locally(cfg, ep, pl)
+        except Exception as e:
+            RELAY_STATUS["connected"] = False
+            RELAY_STATUS["last_error"] = str(e)
+            print(f"[RELAY V2] Reconnexion dans 3s ({e})")
+            time.sleep(3.0)
+
+
 def send_to_peer(cfg, endpoint, payload):
+    if is_relay_mode(cfg):
+        return send_via_relay(cfg, endpoint, payload)
     peers = get_peer_urls(cfg)
     if not peers:
         return False
@@ -1363,6 +1481,8 @@ def make_handler(state: CoopState):
                         "player": state.cfg["player_name"],
                         "role": state.cfg["role"],
                         "sync_mode": state.cfg.get("sync_mode", "option_a"),
+                        "transport_mode": "relay" if is_relay_mode(state.cfg) else "p2p",
+                        "relay_status": dict(RELAY_STATUS),
                         "speak_remote_text": bool(state.cfg.get("play_remote_audio", True)),
                         "hear_distance_m": get_hear_distance_m(state.cfg),
                         "remote_count": read_live_papyrus_state(state.cfg).get("int", {}).get("remote_count", 0),
@@ -1713,8 +1833,12 @@ def main():
     t.start()
     t2 = threading.Thread(target=overlay_watcher_loop, args=(state, stop_event), daemon=True)
     t2.start()
-    # Diffuse automatiquement notre voix custom aux amis 2s apres le demarrage
-    threading.Timer(2.0, lambda: broadcast_my_voice_async(state.cfg)).start()
+    if is_relay_mode(state.cfg):
+        t3 = threading.Thread(target=relay_poll_loop, args=(state, stop_event), daemon=True)
+        t3.start()
+    else:
+        # En P2P, diffuse automatiquement notre voix custom aux amis 2s apres le demarrage
+        threading.Timer(2.0, lambda: broadcast_my_voice_async(state.cfg)).start()
 
     listen_host = str(cfg.get("listen_host", "127.0.0.1") or "127.0.0.1")
     if listen_host in ("0.0.0.0", "::") and not _auth_token(cfg):

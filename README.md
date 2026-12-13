@@ -15,15 +15,28 @@ Pont multijoueur natif et boîte à outils JDR reliant **Skyrim Together Reborn 
    - Décorateurs Papyrus `sntb_coop_players(actorUUID)` et `sntb_npc_opinions(actorUUID)` injectés dans les templates Inja des PNJ.
    - Règles de **débat de groupe** (`0140_together_coop_rules.prompt`) : les PNJ distinguent chaque joueur humain, arbitrent leurs arguments et respectent les jets de dés.
 3. **Synchronisation bidirectionnelle multi-joueurs (`bridge_daemon.py`)** :
-   - **Dialogues + HUD in-game + Relais vocal PocketTTS natif (sans Discord, zéro double appel LLM)** : surveille SQLite `events` (0,6 s), affiche `[PNJ] ...` en jeu et génère la **vraie voix PocketTTS** du PNJ sur les PC des amis via `/test?api=tts` + `/test?api=audio`.
+   - **Mode V2 — Serveur Salon JDR (`server/relay_server.py`)** *(Recommandé)* : serveur relais HTTP Long-Polling central (100 % Python standard, zéro `pip`, latence `< 20 ms`). Zéro échange d'IP, zéro port pare-feu à ouvrir chez les amis, **rattrapage automatique** après un crash ou une arrivée tardive (voix custom `.wav`, bios dynamiques, lore mondial), statut temps réel des membres du salon, et **verrou anti-collision PNJ** (`/lock-npc`).
+   - **Mode V1 — P2P Direct** *(préservé dans l'interface et figé sur le tag `v1.0-p2p`)* : fonctionne toujours pour les parties en LAN ou via Tailscale (`peer_urls`).
+   - **Dialogues + HUD in-game + Relais vocal PocketTTS natif (sans Discord, zéro double appel LLM)** : surveille SQLite `events`, affiche `[PNJ] ...` en jeu et génère la **vraie voix PocketTTS** de chaque PNJ (résolution UUID 3 niveaux compatible SkyrimNet 1.4.2) ainsi que la **voix custom `.wav` clonée** de chaque ami (partagée automatiquement).
    - **Persistance JDR longue durée** : synchronise automatiquement les souvenirs (`memories`), journaux PNJ (`diary_entries`), bios dynamiques & scénarios (`overlay/prompts/`) et le Lore Mondial (`AddWorldKnowledge`).
    - **Filtre de proximité (`hear_distance_m`, `20 m` par défaut)** : vous n'entendez (HUD + voix PocketTTS) que les dialogues qui se passent réellement à portée ; une conversation à l'autre bout de la ville reste silencieuse mais demeure dans la mémoire partagée des PNJ. `0` désactive le filtre.
-
-   - Supporte **2, 3, 4+ joueurs** (`peer_urls`) ainsi que le mode **Option B** (cerveau unique sur l'hôte).
 4. **Logiciel Graphique Autonome (`coop_launcher_gui.py`)** :
-   - 100 % bibliothèque standard Python (`tkinter`), zéro dépendance `pip`.
-   - 4 onglets : **Tableau de Bord**, **Configuration & Réseau** (détection IP LAN/Tailscale, pare-feu 1 clic, token partagé, portée d'écoute), **JDR & Dés (`d20`)** (fil de discussion, **opinions PNJ par joueur**, jets de dés, Lore/Narrateur, pensée secrète MJ, relais Option B), et **🧙 Maître du Jeu IA** (lit l'état de la partie, crée quêtes et intentions secrètes avec mode *Sans Spoiler*, multi-modèles OpenRouter).
+   - 100 % bibliothèque standard Python (`tkinter`), zéro dépendance `pip`, **mise à jour 1 clic depuis GitHub** (`🔄 MAJ GitHub`).
+   - 4 onglets : **Tableau de Bord**, **Configuration & Réseau** (bascule V2 Serveur Salon / V1 P2P Direct, choix de voix custom `.wav`, pare-feu 1 clic, portée d'écoute), **JDR & Dés (`d20`)** (fil de discussion, **opinions PNJ par joueur**, jets de dés, Lore/Narrateur, pensée secrète MJ), et **🧙 Maître du Jeu IA** (mode *Sans Spoiler*, multi-modèles OpenRouter).
    - Les mêmes outils sont aussi disponibles dans le **tableau de bord web** sur `http://127.0.0.1:8765/` (utile pour un second écran).
+
+---
+
+## Déployer le Serveur Salon V2 (au choix)
+
+- **Option 1 — Cloud gratuit 1 clic (Render.com)** :
+  1. Créez un compte gratuit sur [render.com](https://render.com) → **New** → **Blueprint**.
+  2. Sélectionnez ce dépôt GitHub (`render.yaml` est détecté automatiquement).
+  3. Copiez l'URL HTTPS générée (ex. `https://skyrimnet-jdr-relay.onrender.com`) dans l'onglet **Configuration & Réseau** du lanceur → choisissez un nom de **Salon** et un **Mot de passe** communs avec vos amis.
+- **Option 2 — Local (PC de l'hôte)** :
+  - Lancez `server/Lancer_Serveur_Salon_Local.bat` (écoute sur le port `8770`). Vos amis renseignent `http://<votre-IP-Tailscale-ou-LAN>:8770`.
+- **Option 3 — Docker / VPS** :
+  - `docker build -t skyrimnet-relay ./server && docker run -p 8770:8770 skyrimnet-relay`
 
 ---
 

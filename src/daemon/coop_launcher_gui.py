@@ -330,32 +330,48 @@ class CoopLauncherApp:
         form.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         tk.Label(form, text="Paramètres Coop & JDR", bg=CARD, fg="#bfdbfe", font=("Segoe UI", 11, "bold")).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
 
-        # Role & Mode
-        tk.Label(form, text="Rôle :", bg=CARD, fg=FG).grid(row=1, column=0, sticky="w", pady=4)
+        tk.Label(form, text="Mode de transport :", bg=CARD, fg=FG).grid(row=1, column=0, sticky="w", pady=3)
+        self.var_transport = tk.StringVar(value="p2p")
+        t_frame = tk.Frame(form, bg=CARD)
+        t_frame.grid(row=1, column=1, sticky="w", pady=3)
+        tk.Radiobutton(t_frame, text="🌐 V2 Serveur Salon JDR (0 IP, 0 Pare-feu, rattrapage auto)", variable=self.var_transport, value="relay", bg=CARD, fg="#93c5fd", selectcolor=INPUT_BG, activebackground=CARD, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 10))
+        tk.Radiobutton(t_frame, text="🔗 V1 P2P Direct (Tailscale/LAN)", variable=self.var_transport, value="p2p", bg=CARD, fg=FG, selectcolor=INPUT_BG, activebackground=CARD, font=("Segoe UI", 9)).pack(side="left")
+
+        # Ligne V2 Serveur Salon
+        rel_frame = tk.Frame(form, bg=INPUT_BG, padx=8, pady=5, highlightthickness=1, highlightbackground="#2b3345")
+        rel_frame.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(2, 4))
+        tk.Label(rel_frame, text="URL Serveur V2 :", bg=INPUT_BG, fg=MUTED, font=("Segoe UI", 9)).pack(side="left")
+        self.ent_relay_url = self._make_entry(rel_frame, width=30)
+        self.ent_relay_url.pack(side="left", padx=(4, 10))
+        tk.Label(rel_frame, text="Salon :", bg=INPUT_BG, fg=MUTED, font=("Segoe UI", 9)).pack(side="left")
+        self.ent_relay_room = self._make_entry(rel_frame, width=14)
+        self.ent_relay_room.pack(side="left", padx=(4, 10))
+        tk.Label(rel_frame, text="Mdp :", bg=INPUT_BG, fg=MUTED, font=("Segoe UI", 9)).pack(side="left")
+        self.ent_relay_tok = self._make_entry(rel_frame, width=12)
+        self.ent_relay_tok.pack(side="left", padx=(4, 0))
+
+        # Role & Mode (compact sur 1 ligne)
+        tk.Label(form, text="Rôle & Mode IA :", bg=CARD, fg=FG).grid(row=3, column=0, sticky="w", pady=3)
         self.var_role = tk.StringVar(value="host")
-        r_frame = tk.Frame(form, bg=CARD)
-        r_frame.grid(row=1, column=1, sticky="w", pady=4)
-        tk.Radiobutton(r_frame, text="Hôte (MJ / Serveur)", variable=self.var_role, value="host", bg=CARD, fg=FG, selectcolor=INPUT_BG, activebackground=CARD).pack(side="left", padx=(0, 12))
-        tk.Radiobutton(r_frame, text="Joueur (Client)", variable=self.var_role, value="client", bg=CARD, fg=FG, selectcolor=INPUT_BG, activebackground=CARD).pack(side="left")
-
-        tk.Label(form, text="Mode de synchro :", bg=CARD, fg=FG).grid(row=2, column=0, sticky="w", pady=4)
         self.var_mode = tk.StringVar(value="option_a")
-        m_frame = tk.Frame(form, bg=CARD)
-        m_frame.grid(row=2, column=1, sticky="w", pady=4)
-        tk.Radiobutton(m_frame, text="Option A (Chacun son SkyrimNet + PocketTTS croisé)", variable=self.var_mode, value="option_a", bg=CARD, fg=FG, selectcolor=INPUT_BG, activebackground=CARD).pack(side="left", padx=(0, 12))
-        tk.Radiobutton(m_frame, text="Option B (Cerveau Unique)", variable=self.var_mode, value="option_b", bg=CARD, fg=FG, selectcolor=INPUT_BG, activebackground=CARD).pack(side="left")
+        rm_frame = tk.Frame(form, bg=CARD)
+        rm_frame.grid(row=3, column=1, sticky="w", pady=3)
+        tk.Radiobutton(rm_frame, text="Hôte", variable=self.var_role, value="host", bg=CARD, fg=FG, selectcolor=INPUT_BG, activebackground=CARD).pack(side="left", padx=(0, 6))
+        tk.Radiobutton(rm_frame, text="Client", variable=self.var_role, value="client", bg=CARD, fg=FG, selectcolor=INPUT_BG, activebackground=CARD).pack(side="left", padx=(0, 14))
+        tk.Radiobutton(rm_frame, text="Option A (Chacun SkyrimNet)", variable=self.var_mode, value="option_a", bg=CARD, fg=FG, selectcolor=INPUT_BG, activebackground=CARD).pack(side="left", padx=(0, 8))
+        tk.Radiobutton(rm_frame, text="Option B (Cerveau Unique)", variable=self.var_mode, value="option_b", bg=CARD, fg=FG, selectcolor=INPUT_BG, activebackground=CARD).pack(side="left")
 
-        tk.Label(form, text="Nom de ton perso :", bg=CARD, fg=FG).grid(row=3, column=0, sticky="w", pady=4)
+        tk.Label(form, text="Nom de ton perso :", bg=CARD, fg=FG).grid(row=4, column=0, sticky="w", pady=3)
         self.ent_name = self._make_entry(form, width=36)
-        self.ent_name.grid(row=3, column=1, sticky="w", pady=4)
+        self.ent_name.grid(row=4, column=1, sticky="w", pady=3)
 
-        tk.Label(form, text="IP(s) des amis :\n(1 par ligne, ex:\n100.84.12.45)", bg=CARD, fg=FG, justify="left").grid(row=4, column=0, sticky="nw", pady=4)
-        self.txt_peers = tk.Text(form, bg=INPUT_BG, fg=FG, insertbackground=FG, height=4, width=48, relief="flat", highlightthickness=1, highlightbackground="#374151", font=("Consolas", 10))
-        self.txt_peers.grid(row=4, column=1, sticky="w", pady=4)
+        tk.Label(form, text="IP(s) amis (V1 P2P) :", bg=CARD, fg=FG, justify="left").grid(row=5, column=0, sticky="nw", pady=3)
+        self.txt_peers = tk.Text(form, bg=INPUT_BG, fg=FG, insertbackground=FG, height=2, width=48, relief="flat", highlightthickness=1, highlightbackground="#374151", font=("Consolas", 10))
+        self.txt_peers.grid(row=5, column=1, sticky="w", pady=3)
 
-        tk.Label(form, text="Dossier MO2 overwrite :", bg=CARD, fg=FG).grid(row=5, column=0, sticky="w", pady=4)
+        tk.Label(form, text="Dossier MO2 overwrite :", bg=CARD, fg=FG).grid(row=6, column=0, sticky="w", pady=3)
         ov_frame = tk.Frame(form, bg=CARD)
-        ov_frame.grid(row=5, column=1, sticky="ew", pady=4)
+        ov_frame.grid(row=6, column=1, sticky="ew", pady=3)
         self.ent_overwrite = self._make_entry(ov_frame, width=46)
         self.ent_overwrite.pack(side="left", padx=(0, 6))
         self._make_btn(ov_frame, "Parcourir...", self.browse_overwrite, bg="#374151").pack(side="left")
@@ -363,30 +379,27 @@ class CoopLauncherApp:
         self.var_pockettts = tk.BooleanVar(value=True)
         tk.Checkbutton(
             form,
-            text="Relais vocal PocketTTS automatique (entendre les PNJ des amis sans Discord)",
+            text="Relais vocal PocketTTS automatique (voix PNJ + voix custom amis sans Discord)",
             variable=self.var_pockettts,
             bg=CARD,
             fg=FG,
             selectcolor=INPUT_BG,
             activebackground=CARD,
-            font=("Segoe UI", 10),
-        ).grid(row=6, column=0, columnspan=2, sticky="w", pady=8)
+            font=("Segoe UI", 9),
+        ).grid(row=7, column=0, columnspan=2, sticky="w", pady=3)
 
         hear_frame = tk.Frame(form, bg=CARD)
-        hear_frame.grid(row=7, column=0, columnspan=2, sticky="w", pady=(2, 6))
-        tk.Label(hear_frame, text="Portée d'écoute des dialogues distants (mètres, 0 = désactivé) :", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(0, 8))
-        self.ent_hear = self._make_entry(hear_frame, width=8)
-        self.ent_hear.pack(side="left")
-
-        token_frame = tk.Frame(form, bg=CARD)
-        token_frame.grid(row=8, column=0, columnspan=2, sticky="w", pady=(2, 6))
-        tk.Label(token_frame, text="Token partagé de la session (identique sur tous les PC, vide = pas d'auth) :", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(0, 8))
-        self.ent_token = self._make_entry(token_frame, width=28)
+        hear_frame.grid(row=8, column=0, columnspan=2, sticky="w", pady=2)
+        tk.Label(hear_frame, text="Portée d'écoute (m, 0=illimité) :", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
+        self.ent_hear = self._make_entry(hear_frame, width=6)
+        self.ent_hear.pack(side="left", padx=(0, 14))
+        tk.Label(hear_frame, text="Token P2P :", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
+        self.ent_token = self._make_entry(hear_frame, width=18)
         self.ent_token.pack(side="left")
 
         # --- Bloc Voix Custom (synchronisee automatiquement a tous les amis !) ---
-        v_box = tk.Frame(form, bg=INPUT_BG, padx=10, pady=8, highlightthickness=1, highlightbackground="#2b3345")
-        v_box.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(6, 4))
+        v_box = tk.Frame(form, bg=INPUT_BG, padx=10, pady=6, highlightthickness=1, highlightbackground="#2b3345")
+        v_box.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(4, 4))
         tk.Label(v_box, text="🎙 Ma Voix Custom (envoyée automatiquement à tous mes amis)", bg=INPUT_BG, fg="#93c5fd", font=("Segoe UI", 10, "bold")).pack(anchor="w")
 
         v_r1 = tk.Frame(v_box, bg=INPUT_BG)
@@ -706,6 +719,14 @@ class CoopLauncherApp:
         self._log(f"Copié dans le presse-papiers : {txt}")
 
     def _load_cfg_into_ui(self):
+        if hasattr(self, "var_transport"):
+            self.var_transport.set(str(self.cfg.get("transport_mode", "p2p")))
+            self.ent_relay_url.delete(0, "end")
+            self.ent_relay_url.insert(0, str(self.cfg.get("relay_url", "http://127.0.0.1:8770")))
+            self.ent_relay_room.delete(0, "end")
+            self.ent_relay_room.insert(0, str(self.cfg.get("relay_room", "tamriel-coop")))
+            self.ent_relay_tok.delete(0, "end")
+            self.ent_relay_tok.insert(0, str(self.cfg.get("relay_token", self.cfg.get("auth_token", ""))))
         self.var_role.set(self.cfg.get("role", "host"))
         self.var_mode.set(self.cfg.get("sync_mode", "option_a"))
         self.ent_name.delete(0, "end")
@@ -825,6 +846,11 @@ class CoopLauncherApp:
             sn_ov = self.cfg.get("skyrimnet_overwrite_dir", "")
             su_ov = self.cfg.get("storage_util_dir", "")
 
+        if hasattr(self, "var_transport"):
+            self.cfg["transport_mode"] = self.var_transport.get()
+            self.cfg["relay_url"] = self.ent_relay_url.get().strip().rstrip("/")
+            self.cfg["relay_room"] = self.ent_relay_room.get().strip().lower()
+            self.cfg["relay_token"] = self.ent_relay_tok.get().strip()
         self.cfg["role"] = self.var_role.get()
         self.cfg["sync_mode"] = self.var_mode.get()
         self.cfg["player_name"] = self.ent_name.get().strip() or "Aventurier"
@@ -978,6 +1004,24 @@ class CoopLauncherApp:
         self.root.after(0, _done)
 
     def _test_peers_worker(self):
+        if str(self.cfg.get("transport_mode", "p2p")) == "relay":
+            rurl = str(self.cfg.get("relay_url", "")).strip().rstrip("/")
+            rroom = str(self.cfg.get("relay_room", "")).strip().lower()
+            rtok = str(self.cfg.get("relay_token") or self.cfg.get("auth_token") or "").strip()
+            if not rurl or not rroom:
+                self.root.after(0, lambda: self.lbl_peer_test.configure(text="Renseigne l'URL du Serveur V2 et le nom du Salon.", fg=AMBER))
+                return
+            try:
+                req = urllib.request.Request(f"{rurl}/room/{rroom}/status", headers={"X-Room-Token": rtok} if rtok else {})
+                with urllib.request.urlopen(req, timeout=4.0) as r:
+                    j = json.loads(r.read().decode("utf-8", errors="ignore"))
+                members = ", ".join(m.get("player", "?") for m in j.get("online_members", [])) or "aucun autre connecté"
+                txt = f"✅ Salon V2 '{rroom}' OK | En ligne : {members} | {j.get('voices_count',0)} voix, {j.get('overlays_count',0)} bios"
+                self.root.after(0, lambda: self.lbl_peer_test.configure(text=txt, fg=GREEN))
+            except Exception as e:
+                self.root.after(0, lambda err=str(e): self.lbl_peer_test.configure(text=f"❌ Serveur V2 injoignable : {err}", fg=RED))
+            return
+
         peers = self.cfg.get("peer_urls") or ([self.cfg["peer_url"]] if self.cfg.get("peer_url") else [])
         if not peers:
             self.root.after(0, lambda: self.lbl_peer_test.configure(text="Aucune IP d'ami configurée (onglet Configuration).", fg=AMBER))
