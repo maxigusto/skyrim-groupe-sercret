@@ -45,8 +45,31 @@ STATE_PATH = os.path.join(BASE_DIR, "coop_state.json")
 
 def load_config():
     # utf-8-sig : tolere un BOM UTF-8 (Notepad / PowerShell 5) sans planter au demarrage
-    with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
-        return json.load(f)
+    if os.path.exists(CONFIG_PATH):
+        with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
+            return json.load(f)
+    ex_path = os.path.join(BASE_DIR, "config.example.json")
+    if os.path.exists(ex_path):
+        with open(ex_path, "r", encoding="utf-8-sig") as f:
+            cfg = json.load(f)
+    else:
+        cfg = {
+            "role": "client",
+            "sync_mode": "option_a",
+            "transport_mode": "relay",
+            "relay_url": "https://skyrimnet-coop-relay-v2.onrender.com",
+            "relay_room": "tamriel-coop",
+            "player_name": "Aventurier",
+            "listen_host": "127.0.0.1",
+            "listen_port": 8765,
+            "skyrimnet_url": "http://127.0.0.1:8080",
+        }
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+    return cfg
 
 
 def _setup_file_logging():
