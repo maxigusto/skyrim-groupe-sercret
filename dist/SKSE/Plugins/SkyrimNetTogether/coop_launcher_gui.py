@@ -670,16 +670,19 @@ class CoopLauncherApp:
         self.tab_dash = tk.Frame(self.nb, bg=BG)
         self.tab_cfg = tk.Frame(self.nb, bg=BG)
         self.tab_jdr = tk.Frame(self.nb, bg=BG)
+        self.tab_sheet = tk.Frame(self.nb, bg=BG)
         self.tab_mj = tk.Frame(self.nb, bg=BG)
 
         self.nb.add(self.tab_dash, text="  🏠 Tableau de Bord  ")
         self.nb.add(self.tab_cfg, text="  ⚙ Configuration & Voix  ")
         self.nb.add(self.tab_jdr, text="  🎲 Table JDR & Dés  ")
+        self.nb.add(self.tab_sheet, text="  📜 Fiche Perso JDR  ")
         self.nb.add(self.tab_mj, text="  🧙 Maître du Jeu IA  ")
 
         self._build_tab_dashboard()
         self._build_tab_config()
         self._build_tab_jdr()
+        self._build_tab_sheet()
         self._build_tab_mj_ai()
 
     # ---------------- TAB 1 : DASHBOARD ----------------
@@ -1251,10 +1254,12 @@ class CoopLauncherApp:
         dr1.pack(fill="x", pady=(0, 6))
         f_sk = self._labeled_field(dr1, "COMPÉTENCE", padx=(0, 8))
         self.var_skill = tk.StringVar(value="Persuasion")
-        ttk.Combobox(
+        cmb_sk = ttk.Combobox(
             f_sk, textvariable=self.var_skill, width=12, state="readonly",
             values=["Persuasion", "Intimidation", "Mensonge", "Charme", "Perception", "Discrétion"]
-        ).pack(anchor="w")
+        )
+        cmb_sk.pack(anchor="w")
+        cmb_sk.bind("<<ComboboxSelected>>", lambda _e: self._sync_dice_bonus_from_sheet())
 
         f_dnpc = self._labeled_field(dr1, "PNJ CIBLE", padx=(0, 8), expand=True, fill="x")
         self.ent_dice_npc = self._make_entry(f_dnpc, width=8)
@@ -1297,8 +1302,16 @@ class CoopLauncherApp:
         btn_d.pack(side="left", anchor="s")
         self._make_btn(btn_d, "🎲 Lancer d20", self.roll_jdr_d20, bg=PURPLE, pady=5, padx=11, font_size=9).pack()
 
-        self.lbl_dice_res = tk.Label(dice_card, text="", bg=CARD, fg=AMBER, font=("Segoe UI", 9, "bold"), anchor="w")
-        self.lbl_dice_res.pack(fill="x", pady=(4, 0))
+        self.var_dice_adv = tk.BooleanVar(value=False)
+        d_adv_row = tk.Frame(dice_card, bg=CARD)
+        d_adv_row.pack(fill="x", pady=(4, 0))
+        self.chk_dice_adv = tk.Checkbutton(
+            d_adv_row, text="✨ Avantage 2d20 (0)", variable=self.var_dice_adv,
+            bg=CARD, fg=MUTED, selectcolor=INPUT_BG, activebackground=CARD, font=("Segoe UI", 8), state="disabled"
+        )
+        self.chk_dice_adv.pack(side="left")
+        self.lbl_dice_res = tk.Label(d_adv_row, text="", bg=CARD, fg=AMBER, font=("Segoe UI", 9, "bold"), anchor="w")
+        self.lbl_dice_res.pack(side="left", fill="x", expand=True, padx=(8, 0))
 
         # (0,1) Opinion PNJ par joueur
         op_card = self._make_card(grid, padx=14, pady=10)
@@ -1381,6 +1394,246 @@ class CoopLauncherApp:
         self.ent_b_msg = self._make_entry(row, width=16)
         self.ent_b_msg.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self._make_btn(row, "Envoyer", self.send_optb_talk, bg=BTN_DARK, pady=4, padx=12, font_size=9).pack(side="left")
+
+    # ---------------- TAB 3B : FICHE PERSO JDR ----------------
+    def _build_tab_sheet(self):
+        p = self.tab_sheet
+        self._jdr_sheets_cache = {}
+        self._jdr_level_xp = [0, 100, 250, 450, 700, 1000, 1350, 1750, 2200, 2700]
+
+        top = self._make_card(
+            p,
+            title="📜  Fiche Personnage JDR (indépendante du niveau Skyrim vanilla)",
+            subtitle="Gagne de l'XP en réussissant (ou ratant !) de vrais jets JDR. Tes compétences s'appliquent automatiquement dans Shift+G.",
+            padx=16,
+            pady=12,
+        )
+        top.pack(fill="x", padx=4, pady=(4, 8))
+
+        r_id = tk.Frame(top, bg=CARD)
+        r_id.pack(fill="x", pady=(0, 8))
+        self.lbl_sheet_lvl = tk.Label(
+            r_id, text="Niv. 1", bg=PURPLE, fg="#ffffff", font=("Segoe UI", 11, "bold"), padx=10, pady=3
+        )
+        self.lbl_sheet_lvl.pack(side="left", padx=(0, 10))
+        self.lbl_sheet_name = tk.Label(
+            r_id, text=self.cfg.get("player_name", "Aventurier"), bg=CARD, fg=FG, font=("Segoe UI", 12, "bold")
+        )
+        self.lbl_sheet_name.pack(side="left", padx=(0, 14))
+
+        tk.Label(r_id, text="Archétype RP :", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
+        self.ent_sheet_arch = self._make_entry(r_id, width=22)
+        self.ent_sheet_arch.insert(0, "Aventurier")
+        self.ent_sheet_arch.pack(side="left", padx=(0, 6))
+        self._make_btn(r_id, "💾 Enregistrer", self._save_jdr_archetype, bg=ACCENT, pady=4, padx=10, font_size=9).pack(side="left", padx=(0, 10))
+        self._make_btn(r_id, "↺ Réinitialiser points", self._reset_jdr_sheet, bg=BTN_DARK, pady=4, padx=10, font_size=9).pack(side="right")
+
+        r_xp = tk.Frame(top, bg=CARD)
+        r_xp.pack(fill="x", pady=(2, 0))
+        self.cv_xp_bar = tk.Canvas(r_xp, height=14, bg=INPUT_BG, highlightthickness=1, highlightbackground=BORDER)
+        self.cv_xp_bar.pack(side="left", fill="x", expand=True, padx=(0, 12))
+        self.lbl_sheet_xp = tk.Label(r_xp, text="0 / 100 XP", bg=CARD, fg=AMBER, font=("Segoe UI", 9, "bold"))
+        self.lbl_sheet_xp.pack(side="left", padx=(0, 14))
+        self.lbl_sheet_pts = tk.Label(r_xp, text="Points dispo : 4", bg=CARD, fg=GREEN, font=("Segoe UI", 9, "bold"))
+        self.lbl_sheet_pts.pack(side="left", padx=(0, 14))
+        self.lbl_sheet_insp = tk.Label(r_xp, text="✨ Inspiration : 0/3", bg=CARD, fg="#fbbf24", font=("Segoe UI", 9, "bold"))
+        self.lbl_sheet_insp.pack(side="left")
+
+        grid = tk.Frame(p, bg=BG)
+        grid.pack(fill="both", expand=True, padx=4, pady=(0, 4))
+        grid.columnconfigure(0, weight=3)
+        grid.columnconfigure(1, weight=2)
+        grid.rowconfigure(0, weight=1)
+
+        sk_card = self._make_card(
+            grid,
+            title="🎯  Compétences JDR (-1 à +6)",
+            subtitle="Niv.1 : 4 pts (max +2, ou -1 défaut = +1 pt). Dès +3, les PNJ SkyrimNet perçoivent ton talent !",
+            padx=14,
+            pady=10,
+        )
+        sk_card.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
+
+        skill_hints = {
+            "Persuasion": "Convaincre, négocier une faveur, apaiser",
+            "Intimidation": "Faire peur, soutirer un aveu, imposer le respect",
+            "Mensonge": "Bluffer un garde, inventer un alibi crédible",
+            "Charme": "Séduire, flatter, gagner la sympathie",
+            "Perception": "Repérer un détail caché, sentir un piège ou mensonge",
+            "Discrétion": "Passer inaperçu, agir sans éveiller les soupçons",
+        }
+        self._sheet_skill_labels = {}
+        for sk_name, hint in skill_hints.items():
+            row = tk.Frame(sk_card, bg=CARD)
+            row.pack(fill="x", pady=4)
+            tk.Label(row, text=sk_name, bg=CARD, fg=FG, font=("Segoe UI", 10, "bold"), width=12, anchor="w").pack(side="left")
+            tk.Label(row, text=hint, bg=CARD, fg=MUTED, font=("Segoe UI", 8), anchor="w").pack(side="left", fill="x", expand=True, padx=(4, 8))
+            self._make_btn(row, "−", lambda s=sk_name: self._adjust_jdr_skill(s, -1), bg=BTN_DARK, pady=2, padx=8, font_size=9).pack(side="left", padx=(0, 4))
+            lbl_v = tk.Label(row, text="+0", bg=INPUT_BG, fg=FG, font=("Consolas", 10, "bold"), width=4, anchor="center", pady=2)
+            lbl_v.pack(side="left", padx=(0, 4))
+            self._make_btn(row, "+", lambda s=sk_name: self._adjust_jdr_skill(s, 1), bg=PURPLE, pady=2, padx=8, font_size=9).pack(side="left")
+            self._sheet_skill_labels[sk_name] = lbl_v
+
+        grp_card = self._make_card(
+            grid,
+            title="👥  Fiches du Groupe (Salon V2)",
+            subtitle="Synchronisées automatiquement entre tous les joueurs.",
+            padx=14,
+            pady=10,
+        )
+        grp_card.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
+
+        self.txt_group_sheets = scrolledtext.ScrolledText(
+            grp_card, height=11, bg=INPUT_BG, fg=FG, font=("Consolas", 9),
+            relief="flat", bd=6, state="disabled", wrap="word",
+        )
+        self.txt_group_sheets.pack(fill="both", expand=True, pady=(0, 8))
+
+        g_foot = tk.Frame(grp_card, bg=CARD)
+        g_foot.pack(fill="x")
+        tk.Label(g_foot, text="MJ → Joueur :", bg=CARD, fg=MUTED, font=("Segoe UI", 8)).pack(side="left", padx=(0, 4))
+        self.ent_insp_target = self._make_entry(g_foot, width=12)
+        self.ent_insp_target.insert(0, self.cfg.get("player_name", ""))
+        self.ent_insp_target.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self._make_btn(g_foot, "✨ +1 Inspiration", self._grant_jdr_inspiration, bg=AMBER, pady=4, padx=9, font_size=8).pack(side="left")
+
+    def _sync_dice_bonus_from_sheet(self):
+        me = self.cfg.get("player_name", "")
+        sh = (getattr(self, "_jdr_sheets_cache", None) or {}).get(me)
+        if not isinstance(sh, dict):
+            return
+        sk = self.var_skill.get()
+        val = int((sh.get("skills") or {}).get(sk, 0) or 0)
+        self.ent_dice_bonus.delete(0, "end")
+        self.ent_dice_bonus.insert(0, str(val))
+
+    def _adjust_jdr_skill(self, skill: str, delta: int):
+        port = self.cfg.get("listen_port", 8765)
+        me = self.cfg.get("player_name", "")
+        cur_sh = (getattr(self, "_jdr_sheets_cache", None) or {}).get(me) or {}
+        cur_val = int((cur_sh.get("skills") or {}).get(skill, 0) or 0)
+        new_val = cur_val + delta
+        try:
+            res = http_post_json(f"http://127.0.0.1:{port}/jdr-sheet/update", {"skills": {skill: new_val}})
+            if not res.get("ok"):
+                messagebox.showwarning("Fiche JDR", res.get("error", "Impossible de modifier cette compétence."))
+                return
+            sh = res.get("sheet")
+            if isinstance(sh, dict):
+                self._jdr_sheets_cache[res.get("player", me)] = sh
+                self._render_jdr_sheets({"player": res.get("player", me), "jdr_sheets": self._jdr_sheets_cache})
+                self._sync_dice_bonus_from_sheet()
+        except Exception as e:
+            messagebox.showerror("Passerelle hors ligne", f"Démarre d'abord la passerelle.\n({e})")
+
+    def _save_jdr_archetype(self):
+        port = self.cfg.get("listen_port", 8765)
+        arch = self.ent_sheet_arch.get().strip() or "Aventurier"
+        try:
+            res = http_post_json(f"http://127.0.0.1:{port}/jdr-sheet/update", {"archetype": arch})
+            if res.get("ok") and isinstance(res.get("sheet"), dict):
+                me = res.get("player", self.cfg.get("player_name", ""))
+                self._jdr_sheets_cache[me] = res["sheet"]
+                self._render_jdr_sheets({"player": me, "jdr_sheets": self._jdr_sheets_cache})
+                self._log(f"[FICHE JDR] Archétype enregistré : {arch}")
+        except Exception as e:
+            messagebox.showerror("Passerelle hors ligne", f"Démarre d'abord la passerelle.\n({e})")
+
+    def _reset_jdr_sheet(self):
+        if not messagebox.askyesno("Réinitialiser les compétences", "Remettre toutes tes compétences JDR à 0 et récupérer tous tes points ?"):
+            return
+        port = self.cfg.get("listen_port", 8765)
+        try:
+            res = http_post_json(f"http://127.0.0.1:{port}/jdr-sheet/reset", {})
+            if res.get("ok") and isinstance(res.get("sheet"), dict):
+                me = res.get("player", self.cfg.get("player_name", ""))
+                self._jdr_sheets_cache[me] = res["sheet"]
+                self._render_jdr_sheets({"player": me, "jdr_sheets": self._jdr_sheets_cache})
+                self._sync_dice_bonus_from_sheet()
+        except Exception as e:
+            messagebox.showerror("Passerelle hors ligne", f"Démarre d'abord la passerelle.\n({e})")
+
+    def _grant_jdr_inspiration(self):
+        port = self.cfg.get("listen_port", 8765)
+        tgt = self.ent_insp_target.get().strip() or self.cfg.get("player_name", "")
+        try:
+            res = http_post_json(f"http://127.0.0.1:{port}/jdr-sheet/grant-inspiration", {"player": tgt, "amount": 1})
+            if res.get("ok") and isinstance(res.get("sheet"), dict):
+                self._jdr_sheets_cache[tgt] = res["sheet"]
+                self._render_jdr_sheets({"player": self.cfg.get("player_name", ""), "jdr_sheets": self._jdr_sheets_cache})
+                self._log(f"[JDR] +1 Jeton d'Inspiration accordé à {tgt}")
+        except Exception as e:
+            messagebox.showerror("Passerelle hors ligne", f"Démarre d'abord la passerelle.\n({e})")
+
+    def _render_jdr_sheets(self, status_data: dict):
+        sheets = status_data.get("jdr_sheets")
+        if not isinstance(sheets, dict):
+            return
+        self._jdr_sheets_cache = sheets
+        if isinstance(status_data.get("jdr_level_xp"), list):
+            self._jdr_level_xp = status_data["jdr_level_xp"]
+
+        me = str(status_data.get("player") or self.cfg.get("player_name") or "").strip()
+        my_sh = sheets.get(me)
+        if not my_sh and sheets:
+            me, my_sh = next(iter(sheets.items()))
+        if isinstance(my_sh, dict):
+            lvl = int(my_sh.get("level", 1) or 1)
+            xp = int(my_sh.get("xp", 0) or 0)
+            nxt = my_sh.get("next_level_xp")
+            pts = int(my_sh.get("unspent_points", 0) or 0)
+            insp = int(my_sh.get("inspiration", 0) or 0)
+            arch = str(my_sh.get("archetype") or "Aventurier")
+
+            self.lbl_sheet_lvl.configure(text=f"Niv. {lvl}")
+            self.lbl_sheet_name.configure(text=me)
+            if self.root.focus_get() != self.ent_sheet_arch and self.ent_sheet_arch.get().strip() != arch:
+                self.ent_sheet_arch.delete(0, "end")
+                self.ent_sheet_arch.insert(0, arch)
+            self.lbl_sheet_xp.configure(text=f"{xp} / {nxt} XP" if nxt else f"{xp} XP (MAX)")
+            self.lbl_sheet_pts.configure(text=f"Points dispo : {pts}", fg=GREEN if pts > 0 else MUTED)
+            self.lbl_sheet_insp.configure(text=f"✨ Inspiration : {insp}/3")
+
+            if hasattr(self, "chk_dice_adv"):
+                self.chk_dice_adv.configure(
+                    text=f"✨ Avantage 2d20 ({insp})",
+                    fg=AMBER if insp > 0 else MUTED,
+                    state="normal" if insp > 0 else "disabled",
+                )
+                if insp <= 0:
+                    self.var_dice_adv.set(False)
+
+            prev_xp = self._jdr_level_xp[lvl - 1] if (lvl - 1) < len(self._jdr_level_xp) else 0
+            ratio = 1.0 if not nxt else max(0.0, min(1.0, (xp - prev_xp) / max(1, nxt - prev_xp)))
+            self.cv_xp_bar.delete("all")
+            w = max(120, self.cv_xp_bar.winfo_width())
+            self.cv_xp_bar.create_rectangle(0, 0, int(w * ratio), 14, fill=PURPLE, outline="")
+
+            sk_map = my_sh.get("skills") or {}
+            for sk_name, lbl_v in self._sheet_skill_labels.items():
+                v = int(sk_map.get(sk_name, 0) or 0)
+                col = GREEN if v >= 3 else (FG if v > 0 else (RED if v < 0 else MUTED))
+                lbl_v.configure(text=f"{v:+d}" if v != 0 else " 0", fg=col)
+
+        lines = []
+        for pname, sh in sorted(sheets.items(), key=lambda kv: (kv[0] != me, kv[0].lower())):
+            if not isinstance(sh, dict):
+                continue
+            sk_s = ", ".join(f"{k[:4]} {int(v):+d}" for k, v in (sh.get("skills") or {}).items() if int(v or 0) != 0) or "Aucune spécialité"
+            st = sh.get("stats") or {}
+            tag = " (Toi)" if pname == me else ""
+            lines.append(
+                f"• {pname}{tag} — Niv.{sh.get('level', 1)} [{sh.get('archetype', 'Aventurier')}]\n"
+                f"  XP: {sh.get('xp', 0)} | ✨ Insp: {sh.get('inspiration', 0)}/3 | Jets: {st.get('successes', 0)}/{st.get('rolls', 0)}\n"
+                f"  Talents: {sk_s}\n"
+            )
+        sig = "\n".join(lines)
+        if getattr(self, "_last_sheets_sig", None) != sig:
+            self._last_sheets_sig = sig
+            self.txt_group_sheets.configure(state="normal")
+            self.txt_group_sheets.delete("1.0", "end")
+            self.txt_group_sheets.insert("end", sig or "En attente des fiches du groupe...")
+            self.txt_group_sheets.configure(state="disabled")
 
     # ---------------- TAB 4 : MAITRE DU JEU IA ----------------
     def _build_tab_mj_ai(self):
@@ -2179,6 +2432,7 @@ class CoopLauncherApp:
                 "bonus": bonus,
                 "dc": dc_num,
                 "dc_mode": dc_mode,
+                "use_advantage": bool(getattr(self, "var_dice_adv", None) and self.var_dice_adv.get()),
                 "intent": intent,
                 "trigger_npc": bool(self.var_dice_react.get()),
             }, timeout=10.0)
@@ -2189,12 +2443,15 @@ class CoopLauncherApp:
             used_dc = res.get("dc", dc_num)
             dc_rsn = str(res.get("dc_reason", "") or "").strip()
             dc_tag = f"DD {used_dc}" + (f" ({dc_rsn})" if dc_rsn else (" [IA]" if res.get("dc_auto") else ""))
+            xp_add = int(res.get("awarded_xp", 0) or 0)
+            xp_tag = f"  (+{xp_add} XP)" if xp_add > 0 else ""
+            lvl_tag = f"  🎉 NIVEAU {res.get('new_level')} !" if res.get("leveled_up") else ""
             col = GREEN if "REUSSITE" in v else RED
             self.lbl_dice_res.configure(
-                text=f"🎲 {skill} : d20={raw} ({'+'+str(bonus) if bonus>=0 else bonus}) → {tot} vs {dc_tag} — {v}",
+                text=f"🎲 {skill} : d20={raw} ({'+'+str(bonus) if bonus>=0 else bonus}) → {tot} vs {dc_tag} — {v}{xp_tag}{lvl_tag}",
                 fg=col,
             )
-            self._log(f"[D20 {skill}] {tot} vs {dc_tag} ({v}) sur {npc or 'Groupe'}")
+            self._log(f"[D20 {skill}] {tot} vs {dc_tag} ({v}){xp_tag} sur {npc or 'Groupe'}")
         except Exception as e:
             messagebox.showerror("Passerelle hors ligne", f"Démarre d'abord la passerelle.\n({e})")
 
@@ -2361,6 +2618,7 @@ class CoopLauncherApp:
                     self.ent_b_sender.insert(0, m.group(1).strip())
 
             self._render_chat_history(status_data.get("recent_history", []))
+            self._render_jdr_sheets(status_data)
         else:
             self.badge_players.configure(text="●  Joueurs : —", fg=MUTED)
             self.badge_relay.configure(text="●  Salon V2 : hors ligne", fg=MUTED)

@@ -97,6 +97,138 @@ def _auth_token(cfg):
     return str(cfg.get("auth_token", "") or "").strip()
 
 
+JDR_SKILLS = ["Persuasion", "Intimidation", "Mensonge", "Charme", "Perception", "Discrétion"]
+JDR_LEVEL_XP = [0, 100, 250, 450, 700, 1000, 1350, 1750, 2200, 2700]
+JDR_BASE_POINTS = 4
+JDR_MIN_SKILL = -1
+JDR_MAX_SKILL = 6
+JDR_XP_COOLDOWN_SEC = 90
+
+
+def _default_jdr_sheet(archetype: str = "Aventurier") -> dict:
+    return {
+        "archetype": archetype or "Aventurier",
+        "level": 1,
+        "xp": 0,
+        "inspiration": 0,
+        "skills": {sk: 0 for sk in JDR_SKILLS},
+        "stats": {"rolls": 0, "successes": 0, "crits": 0, "fumbles": 0},
+        "last_xp_ts": 0.0,
+        "updated_at": time.time(),
+    }
+
+
+def _normalize_jdr_sheet(raw: dict) -> dict:
+    base = _default_jdr_sheet(str((raw or {}).get("archetype") or "Aventurier").strip()[:48])
+    try:
+        lvl = max(1, min(len(JDR_LEVEL_XP), int((raw or {}).get("level", 1) or 1)))
+    except (TypeError, ValueError):
+        lvl = 1
+    try:
+        xp = max(0, int((raw or {}).get("xp", 0) or 0))
+    except (TypeError, ValueError):
+        xp = 0
+    while lvl < len(JDR_LEVEL_XP) and xp >= JDR_LEVEL_XP[lvl]:
+        lvl += 1
+    try:
+        insp = max(0, min(3, int((raw or {}).get("inspiration", 0) or 0)))
+    except (TypeError, ValueError):
+        insp = 0
+    raw_sk = (raw or {}).get("skills") or {}
+    skills = {}
+    for sk in JDR_SKILLS:
+        try:
+            v = int(raw_sk.get(sk, 0) or 0)
+        except (TypeError, ValueError):
+            v = 0
+        skills[sk] = max(JDR_MIN_SKILL, min(JDR_MAX_SKILL, v))
+    raw_st = (raw or {}).get("stats") or {}
+    stats = {}
+    for k in ("rolls", "successes", "crits", "fumbles"):
+        try:
+            stats[k] = max(0, int(raw_st.get(k, 0) or 0))
+        except (TypeError, ValueError):
+            stats[k] = 0
+    try:
+        last_xp_ts = float((raw or {}).get("last_xp_ts", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        last_xp_ts = 0.0
+    try:
+        updated_at = float((raw or {}).get("updated_at", time.time()) or time.time())
+    except (TypeError, ValueError):
+        updated_at = time.time()
+
+    total_budget = JDR_BASE_POINTS + (lvl - 1)
+    used = sum(skills.values())
+    base.update({
+        "level": lvl,
+        "xp": xp,
+        "next_level_xp": JDR_LEVEL_XP[lvl] if lvl < len(JDR_LEVEL_XP) else None,
+        "total_points": total_budget,
+        "used_points": used,
+        "unspent_points": total_budget - used,
+        "inspiration": insp,
+        "skills": skills,
+        "stats": stats,
+        "last_xp_ts": last_xp_ts,
+        "updated_at": updated_at,
+    })
+    return base
+
+
+def sync_jdr_reputation_to_skyrimnet(cfg: dict, player_name: str, sheet: dict):
+    """Ecrit un fichier .prompt discret dans overlay/prompts pour que les PNJ SkyrimNet percoivent la reputation JDR."""
+    ov_dir = str(cfg.get("skyrimnet_overwrite_dir", "") or "").strip()
+    if not ov_dir:
+        return
+    prompts_dir = os.path.join(ov_dir, "overlay", "prompts")
+    if not os.path.isdir(prompts_dir):
+        return
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "_", str(player_name or "joueur").strip())[:32] or "joueur"
+    fpath = os.path.join(prompts_dir, f"sntb_jdr_reputation_{safe}.prompt")
+    lvl = int(sheet.get("level", 1))
+    arch = str(sheet.get("archetype") or "Aventurier").strip()
+    skills = sheet.get("skills") or {}
+    notable = []
+    traits_high = {
+        "Persuasion": "orateur convaincant",
+        "Intimidation": "presence imposante et menacante",
+        "Mensonge": "beau parleur ruse",
+        "Charme": "prestance seduisante et charismatique",
+        "Perception": "regard vif qui remarque chaque detail",
+        "Discrétion": "allure furtive et silencieuse",
+    }
+    traits_low = {
+        "Persuasion": "maladroit dans ses arguments",
+        "Intimidation": "peu intimidant",
+        "Mensonge": "pietre menteur facile a percer",
+        "Charme": "manque de tact en societe",
+        "Perception": "distrait",
+        "Discrétion": "bruyant et peu discret",
+    }
+    for sk in JDR_SKILLS:
+        val = int(skills.get(sk, 0) or 0)
+        if val >= 5:
+            notable.append(f"{traits_high[sk]} (maitrise legendaire +{val})")
+        elif val >= 3:
+            notable.append(f"{traits_high[sk]} (+{val})")
+        elif val <= -1:
+            notable.append(f"{traits_low[sk]} ({val})")
+    if not notable and lvl <= 1 and arch.lower() == "aventurier":
+        return
+    lines = [
+        f"[Profil RP JDR de {player_name}]",
+        f"Archetype : {arch} (Niveau JDR {lvl}/10).",
+    ]
+    if notable:
+        lines.append("Traits perceptibles par les PNJ : " + "; ".join(notable) + ".")
+    try:
+        with open(fpath, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except Exception:
+        pass
+
+
 class CoopState:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -109,6 +241,7 @@ class CoopState:
         }
         self.opinions = {}
         self.shared_history = []
+        self.jdr_sheets = {cfg["player_name"]: _normalize_jdr_sheet({})}
         self.seen_hashes = set()
         self._load()
 
@@ -120,6 +253,10 @@ class CoopState:
                 self.players.update(data.get("players", {}))
                 self.opinions = data.get("opinions", {})
                 self.shared_history = data.get("shared_history", [])[-30:]
+                raw_sheets = data.get("jdr_sheets") or {}
+                for pname, sh in raw_sheets.items():
+                    if isinstance(sh, dict):
+                        self.jdr_sheets[pname] = _normalize_jdr_sheet(sh)
             except Exception as e:
                 print(f"[WARN] Chargement coop_state.json ignore: {e}")
 
@@ -129,9 +266,162 @@ class CoopState:
                 "players": self.players,
                 "opinions": self.opinions,
                 "shared_history": self.shared_history[-30:],
+                "jdr_sheets": self.jdr_sheets,
             }
             with open(STATE_PATH, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
+
+    def get_jdr_sheet(self, player_name: str) -> dict:
+        pn = str(player_name or self.cfg.get("player_name", "Aventurier")).strip() or "Aventurier"
+        with self.lock:
+            sh = self.jdr_sheets.get(pn)
+            if sh is None:
+                sh = _normalize_jdr_sheet({})
+                self.jdr_sheets[pn] = sh
+            else:
+                sh = _normalize_jdr_sheet(sh)
+                self.jdr_sheets[pn] = sh
+            return json.loads(json.dumps(sh))
+
+    def get_jdr_skill_bonus(self, player_name: str, skill: str) -> int:
+        sh = self.get_jdr_sheet(player_name)
+        return int((sh.get("skills") or {}).get(skill, 0) or 0)
+
+    def update_jdr_sheet(self, player_name: str, archetype=None, skills=None) -> tuple:
+        pn = str(player_name or self.cfg.get("player_name", "Aventurier")).strip() or "Aventurier"
+        with self.lock:
+            cur = _normalize_jdr_sheet(self.jdr_sheets.get(pn) or {})
+            if archetype is not None:
+                clean_arch = str(archetype).strip()[:48] or "Aventurier"
+                cur["archetype"] = clean_arch
+            if isinstance(skills, dict):
+                new_sk = dict(cur["skills"])
+                for sk in JDR_SKILLS:
+                    if sk in skills:
+                        try:
+                            new_sk[sk] = max(JDR_MIN_SKILL, min(JDR_MAX_SKILL, int(skills[sk])))
+                        except (TypeError, ValueError):
+                            pass
+                budget = JDR_BASE_POINTS + (cur["level"] - 1)
+                if sum(new_sk.values()) > budget:
+                    return (False, f"Budget depasse ({sum(new_sk.values())}/{budget} pts)", cur)
+                if cur["level"] == 1 and any(v > 2 for v in new_sk.values()):
+                    return (False, "Au niveau 1, maximum +2 par competence.", cur)
+                cur["skills"] = new_sk
+            cur["updated_at"] = time.time()
+            cur = _normalize_jdr_sheet(cur)
+            self.jdr_sheets[pn] = cur
+        self.save()
+        sync_jdr_reputation_to_skyrimnet(self.cfg, pn, cur)
+        return (True, "OK", cur)
+
+    def reset_jdr_sheet(self, player_name: str) -> dict:
+        pn = str(player_name or self.cfg.get("player_name", "Aventurier")).strip() or "Aventurier"
+        with self.lock:
+            cur = _normalize_jdr_sheet(self.jdr_sheets.get(pn) or {})
+            cur["skills"] = {sk: 0 for sk in JDR_SKILLS}
+            cur["updated_at"] = time.time()
+            cur = _normalize_jdr_sheet(cur)
+            self.jdr_sheets[pn] = cur
+        self.save()
+        sync_jdr_reputation_to_skyrimnet(self.cfg, pn, cur)
+        return cur
+
+    def consume_inspiration(self, player_name: str) -> bool:
+        pn = str(player_name or self.cfg.get("player_name", "Aventurier")).strip() or "Aventurier"
+        with self.lock:
+            cur = _normalize_jdr_sheet(self.jdr_sheets.get(pn) or {})
+            if cur["inspiration"] <= 0:
+                return False
+            cur["inspiration"] -= 1
+            cur["updated_at"] = time.time()
+            self.jdr_sheets[pn] = _normalize_jdr_sheet(cur)
+        self.save()
+        return True
+
+    def grant_inspiration(self, player_name: str, amount: int = 1) -> dict:
+        pn = str(player_name or self.cfg.get("player_name", "Aventurier")).strip() or "Aventurier"
+        with self.lock:
+            cur = _normalize_jdr_sheet(self.jdr_sheets.get(pn) or {})
+            cur["inspiration"] = max(0, min(3, cur["inspiration"] + int(amount or 1)))
+            cur["updated_at"] = time.time()
+            cur = _normalize_jdr_sheet(cur)
+            self.jdr_sheets[pn] = cur
+        self.save()
+        return cur
+
+    def award_jdr_roll_xp(self, player_name: str, dc: int, raw_roll: int, verdict: str, target_npc: str, intent: str) -> dict:
+        pn = str(player_name or self.cfg.get("player_name", "Aventurier")).strip() or "Aventurier"
+        now = time.time()
+        has_context = bool(str(target_npc or "").strip() or str(intent or "").strip())
+        with self.lock:
+            cur = _normalize_jdr_sheet(self.jdr_sheets.get(pn) or {})
+            st = cur["stats"]
+            st["rolls"] += 1
+            is_succ = "REUSSITE" in verdict
+            if is_succ:
+                st["successes"] += 1
+            if raw_roll == 20:
+                st["crits"] += 1
+            elif raw_roll == 1:
+                st["fumbles"] += 1
+
+            insp_gained = False
+            if raw_roll == 20 and cur["inspiration"] < 3:
+                cur["inspiration"] += 1
+                insp_gained = True
+
+            awarded_xp = 0
+            cooldown_left = 0
+            if has_context:
+                elapsed = now - float(cur.get("last_xp_ts", 0.0) or 0.0)
+                if elapsed >= JDR_XP_COOLDOWN_SEC:
+                    if is_succ:
+                        if dc >= 18:
+                            awarded_xp = 60
+                        elif dc >= 15:
+                            awarded_xp = 40
+                        elif dc >= 12:
+                            awarded_xp = 25
+                        else:
+                            awarded_xp = 15
+                        if raw_roll == 20:
+                            awarded_xp *= 2
+                    else:
+                        awarded_xp = 10
+                    cur["xp"] += awarded_xp
+                    cur["last_xp_ts"] = now
+                else:
+                    cooldown_left = int(max(1, JDR_XP_COOLDOWN_SEC - elapsed))
+
+            old_lvl = cur["level"]
+            cur["updated_at"] = now
+            cur = _normalize_jdr_sheet(cur)
+            new_lvl = cur["level"]
+            leveled_up = new_lvl > old_lvl
+            self.jdr_sheets[pn] = cur
+        self.save()
+        if leveled_up or insp_gained:
+            sync_jdr_reputation_to_skyrimnet(self.cfg, pn, cur)
+        return {
+            "awarded_xp": awarded_xp,
+            "leveled_up": leveled_up,
+            "new_level": new_lvl,
+            "inspiration_gained": insp_gained,
+            "cooldown_left": cooldown_left,
+            "sheet": cur,
+        }
+
+    def merge_remote_jdr_sheet(self, player_name: str, sheet: dict) -> dict:
+        pn = str(player_name or "").strip()
+        if not pn or not isinstance(sheet, dict):
+            return {}
+        norm = _normalize_jdr_sheet(sheet)
+        with self.lock:
+            self.jdr_sheets[pn] = norm
+        self.save()
+        sync_jdr_reputation_to_skyrimnet(self.cfg, pn, norm)
+        return norm
 
     def register_player(self, name, description):
         with self.lock:
@@ -371,6 +661,12 @@ def relay_poll_loop(state: CoopState, stop_event: threading.Event):
                 caught_up = True
                 broadcast_my_voice_async(cfg)
                 seed_local_overlays_to_relay_async(cfg, existing_ov_rels)
+                try:
+                    me_p = str(cfg.get("player_name", "") or "").strip()
+                    if me_p:
+                        send_to_peer_async(cfg, "/jdr-sheet-sync", {"player": me_p, "sheet": state.get_jdr_sheet(me_p), "_forwarded": True})
+                except Exception:
+                    pass
 
             ev_url = f"{base}/room/{room}/events?since={since_seq}&client_id={RELAY_CLIENT_ID}&player={player_q}&timeout=25"
             req2 = urllib.request.Request(ev_url, headers=headers)
@@ -1850,8 +2146,20 @@ def make_handler(state: CoopState):
                         },
                         "opinions": state.opinions,
                         "recent_history": state.shared_history[-10:],
+                        "jdr_sheets": state.jdr_sheets,
+                        "jdr_level_xp": JDR_LEVEL_XP,
                     }
                 self._send_json(200, payload)
+                return
+            if self.path == "/jdr-sheet":
+                if not self._authorized():
+                    self._send_json(401, {"error": "unauthorized"})
+                    return
+                me_p = str(read_live_strings(state.cfg).get("local_player") or state.cfg.get("player_name") or "Aventurier").strip()
+                my_sh = state.get_jdr_sheet(me_p)
+                with state.lock:
+                    all_sh = json.loads(json.dumps(state.jdr_sheets))
+                self._send_json(200, {"ok": True, "player": me_p, "sheet": my_sh, "sheets": all_sh, "level_xp": JDR_LEVEL_XP})
                 return
             if self.path == "/mj-context":
                 # Egalement disponible en GET (le MJ IA / les agents faisaient un GET -> 404 avant)
@@ -2018,12 +2326,51 @@ def make_handler(state: CoopState):
                 self._send_json(200, {"ok": True})
                 return
 
+            if self.path == "/jdr-sheet/update":
+                me_p = str(data.get("player") or read_live_strings(state.cfg).get("local_player") or state.cfg.get("player_name") or "Aventurier").strip()
+                ok_u, msg_u, cur_sh = state.update_jdr_sheet(me_p, archetype=data.get("archetype"), skills=data.get("skills"))
+                if not ok_u:
+                    self._send_json(400, {"ok": False, "error": msg_u, "sheet": cur_sh})
+                    return
+                send_to_peer_async(state.cfg, "/jdr-sheet-sync", {"player": me_p, "sheet": cur_sh, "_forwarded": True})
+                self._send_json(200, {"ok": True, "player": me_p, "sheet": cur_sh})
+                return
+
+            if self.path == "/jdr-sheet/reset":
+                me_p = str(data.get("player") or read_live_strings(state.cfg).get("local_player") or state.cfg.get("player_name") or "Aventurier").strip()
+                cur_sh = state.reset_jdr_sheet(me_p)
+                send_to_peer_async(state.cfg, "/jdr-sheet-sync", {"player": me_p, "sheet": cur_sh, "_forwarded": True})
+                self._send_json(200, {"ok": True, "player": me_p, "sheet": cur_sh})
+                return
+
+            if self.path == "/jdr-sheet/grant-inspiration":
+                target_p = str(data.get("player") or state.cfg.get("player_name") or "").strip()
+                amt = int(data.get("amount", 1) or 1)
+                is_fwd = bool(data.get("_forwarded", False))
+                cur_sh = state.grant_inspiration(target_p, amt)
+                if not is_fwd:
+                    call_sntb_async(state.cfg, "ShowHudNotification", [f"[JDR] {target_p} recoit +{amt} Jeton d'Inspiration !"])
+                    send_to_peer_async(state.cfg, "/jdr-sheet-sync", {"player": target_p, "sheet": cur_sh, "_forwarded": True})
+                self._send_json(200, {"ok": True, "player": target_p, "sheet": cur_sh})
+                return
+
+            if self.path == "/jdr-sheet-sync":
+                src_p = str(data.get("player") or "").strip()
+                raw_sh = data.get("sheet")
+                if src_p and isinstance(raw_sh, dict):
+                    state.merge_remote_jdr_sheet(src_p, raw_sh)
+                self._send_json(200, {"ok": True})
+                return
+
             if self.path == "/jdr-roll":
                 live_local = read_live_strings(state.cfg).get("local_player") or state.cfg["player_name"]
                 player = str(data.get("player") or live_local).strip()
                 target_npc = str(data.get("target_npc", "")).strip()
                 skill = str(data.get("skill", "Persuasion")).strip()
-                bonus = int(data.get("bonus", 0) or 0)
+                if data.get("bonus") is None or bool(data.get("use_sheet_bonus", False)):
+                    bonus = state.get_jdr_skill_bonus(player, skill)
+                else:
+                    bonus = int(data.get("bonus", 0) or 0)
                 intent = str(data.get("intent", "")).strip()
                 is_forwarded = bool(data.get("_forwarded", False))
 
@@ -2047,7 +2394,16 @@ def make_handler(state: CoopState):
                 else:
                     dc = parsed_dc
 
-                raw_roll = int(data.get("raw_roll") or random.randint(1, 20))
+                adv_rolls = data.get("advantage_rolls") if isinstance(data.get("advantage_rolls"), list) else None
+                if not is_forwarded and data.get("raw_roll") is None:
+                    if bool(data.get("use_advantage", False)) and state.consume_inspiration(player):
+                        r1, r2 = random.randint(1, 20), random.randint(1, 20)
+                        adv_rolls = [r1, r2]
+                        raw_roll = max(r1, r2)
+                    else:
+                        raw_roll = random.randint(1, 20)
+                else:
+                    raw_roll = int(data.get("raw_roll") or random.randint(1, 20))
                 total = raw_roll + bonus
 
                 if raw_roll == 20:
@@ -2063,11 +2419,20 @@ def make_handler(state: CoopState):
                     verdict = "ECHEC"
                     effect = "echoue : la cible reste sceptique et refuse."
 
+                xp_res = {"awarded_xp": 0, "leveled_up": False, "new_level": state.get_jdr_sheet(player)["level"], "inspiration_gained": False, "cooldown_left": 0}
+                if not is_forwarded:
+                    xp_res = state.award_jdr_roll_xp(player, dc, raw_roll, verdict, target_npc, intent)
+                    if xp_res.get("leveled_up"):
+                        call_sntb_async(state.cfg, "ShowHudNotification", [f"[JDR] {player} passe Niveau {xp_res['new_level']} ! +1 pt de competence"])
+                    elif xp_res.get("inspiration_gained"):
+                        call_sntb_async(state.cfg, "ShowHudNotification", [f"[JDR] 20 naturel ! +1 Jeton d'Inspiration"])
+
                 intent_part = f" ({intent})" if intent else ""
                 target_part = f" envers {target_npc}" if target_npc else ""
                 dc_lbl = f"DD {dc}" + (f" - {dc_reason}" if dc_reason else "")
+                adv_lbl = f" [Avantage 2d20: {adv_rolls[0]}/{adv_rolls[1]}]" if adv_rolls and len(adv_rolls) == 2 else ""
                 narration = (
-                    f"[JET DE DES JDR : {raw_roll}{'+' + str(bonus) if bonus > 0 else (str(bonus) if bonus < 0 else '')}={total} vs {dc_lbl} — {verdict} en {skill}] "
+                    f"[JET DE DES JDR : {raw_roll}{'+' + str(bonus) if bonus > 0 else (str(bonus) if bonus < 0 else '')}={total} vs {dc_lbl} — {verdict} en {skill}{adv_lbl}] "
                     f"La tentative de {player}{target_part}{intent_part} {effect}"
                 )
                 trigger_npc = bool(data.get("trigger_npc", True)) and (not is_forwarded)
@@ -2090,6 +2455,8 @@ def make_handler(state: CoopState):
                             "dc": dc,
                             "dc_reason": dc_reason,
                             "dc_auto": dc_auto,
+                            "advantage_rolls": adv_rolls,
+                            "awarded_xp": xp_res.get("awarded_xp", 0),
                             "verdict": verdict,
                             "intent": intent,
                         },
@@ -2103,6 +2470,7 @@ def make_handler(state: CoopState):
                         "bonus": bonus,
                         "intent": intent,
                         "raw_roll": raw_roll,
+                        "advantage_rolls": adv_rolls,
                         "dc": dc,
                         "dc_reason": dc_reason,
                         "dc_auto": dc_auto,
@@ -2111,16 +2479,24 @@ def make_handler(state: CoopState):
                         "_forwarded": True,
                     }
                     send_to_peer_async(state.cfg, "/jdr-roll", fwd)
+                    if xp_res.get("sheet"):
+                        send_to_peer_async(state.cfg, "/jdr-sheet-sync", {"player": player, "sheet": xp_res["sheet"], "_forwarded": True})
 
                 self._send_json(200, {
                     "ok": True,
                     "raw_roll": raw_roll,
+                    "advantage_rolls": adv_rolls,
                     "bonus": bonus,
                     "total": total,
                     "dc": dc,
                     "dc_reason": dc_reason,
                     "dc_auto": dc_auto,
                     "verdict": verdict,
+                    "awarded_xp": xp_res.get("awarded_xp", 0),
+                    "leveled_up": xp_res.get("leveled_up", False),
+                    "new_level": xp_res.get("new_level", 1),
+                    "inspiration_gained": xp_res.get("inspiration_gained", False),
+                    "cooldown_left": xp_res.get("cooldown_left", 0),
                     "narration": narration,
                 })
                 return
@@ -2372,6 +2748,8 @@ def run_dice_overlay_window(b64_payload: str, mute_sfx: bool = False):
     dc = int(info.get("dc", 12) or 12)
     dc_reason = str(info.get("dc_reason", "") or "").strip()
     dc_auto = bool(info.get("dc_auto", False))
+    adv_rolls = info.get("advantage_rolls") if isinstance(info.get("advantage_rolls"), list) else None
+    awarded_xp = int(info.get("awarded_xp", 0) or 0)
     verdict = str(info.get("verdict", "REUSSITE"))
 
     # Palette selon le resultat final
@@ -2586,10 +2964,12 @@ def run_dice_overlay_window(b64_payload: str, mute_sfx: bool = False):
             sub_col = "#93c5fd"
         else:
             b_str = f"+{bonus}" if bonus > 0 else (f"-{abs(bonus)}" if bonus < 0 else "")
+            adv_str = f" [2d20:{adv_rolls[0]}/{adv_rolls[1]}]" if adv_rolls and len(adv_rolls) == 2 else ""
+            xp_str = f"  (+{awarded_xp} XP)" if awarded_xp > 0 else ""
             roll_expr = f"d20({raw_roll}){b_str} = {total}" if b_str else f"d20 = {total}"
-            sub_txt = f"{roll_expr}  vs  DD {dc}   •   {verdict}"
+            sub_txt = f"{roll_expr}{adv_str} vs DD {dc}  •  {verdict}{xp_str}"
             sub_col = accent_hex
-        sub_sz = 11 if len(sub_txt) > 36 else 12
+        sub_sz = 10 if len(sub_txt) > 42 else (11 if len(sub_txt) > 34 else 12)
         cv.create_text(W // 2, by0 + 58, text=sub_txt, fill=sub_col, font=("Segoe UI", sub_sz, "bold"))
 
         root.after(16, render_frame)
@@ -2737,7 +3117,7 @@ def _collect_known_players_for_mj(state: CoopState) -> list:
     return result
 
 
-def spawn_dice_dialog_async(cfg: dict, nearest_npc: str, default_skill: str, default_bonus: int):
+def spawn_dice_dialog_async(cfg: dict, nearest_npc: str, default_skill: str, default_bonus: int, sheet: dict = None):
     """Ouvre la fenetre de jet de de JDR par-dessus Skyrim (Shift+G par defaut)."""
     global _DICE_DIALOG_PROC
     if sys.platform != "win32":
@@ -2745,6 +3125,7 @@ def spawn_dice_dialog_async(cfg: dict, nearest_npc: str, default_skill: str, def
     if _DICE_DIALOG_PROC is not None and _DICE_DIALOG_PROC.poll() is None:
         return  # deja ouverte
     try:
+        sh = sheet if isinstance(sheet, dict) else {}
         payload = {
             "port": int(cfg.get("listen_port", 8765)),
             "token": _auth_token(cfg),
@@ -2752,6 +3133,9 @@ def spawn_dice_dialog_async(cfg: dict, nearest_npc: str, default_skill: str, def
             "skill": default_skill,
             "bonus": default_bonus,
             "dc_choice": str(cfg.get("dice_hotkey_dc", "Normal (12)") or "Normal (12)"),
+            "sheet_skills": sh.get("skills") or {},
+            "inspiration": int(sh.get("inspiration", 0) or 0),
+            "jdr_level": int(sh.get("level", 1) or 1),
         }
         b64 = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
         py_exe = sys.executable
@@ -2848,7 +3232,13 @@ def run_dice_dialog_window(b64_payload: str, auto_close_ms: int = 0):
     token = str(info.get("token", "") or "")
     default_npc = str(info.get("target_npc", "") or "Gerdur")
     default_skill = str(info.get("skill", "") or "Persuasion")
-    default_bonus = str(info.get("bonus", 0))
+    sheet_skills = info.get("sheet_skills") if isinstance(info.get("sheet_skills"), dict) else {}
+    inspiration = int(info.get("inspiration", 0) or 0)
+    jdr_level = int(info.get("jdr_level", 1) or 1)
+    if default_skill in sheet_skills:
+        default_bonus = str(int(sheet_skills.get(default_skill, 0) or 0))
+    else:
+        default_bonus = str(info.get("bonus", 0))
     default_dc_choice = str(info.get("dc_choice", "") or "Normal (12)")
     if default_dc_choice not in DICE_DC_CHOICES:
         default_dc_choice = "Normal (12)"
@@ -2886,7 +3276,7 @@ def run_dice_dialog_window(b64_payload: str, auto_close_ms: int = 0):
 
     hdr = tk.Frame(inner, bg=BG_D)
     hdr.pack(fill="x", pady=(0, 10))
-    tk.Label(hdr, text="🎲  JET DE DÉS JDR (d20)", bg=BG_D, fg="#fbbf24", font=("Segoe UI", 12, "bold")).pack(side="left")
+    tk.Label(hdr, text=f"🎲  JET DE DÉS JDR (d20)  •  Niv.{jdr_level}", bg=BG_D, fg="#fbbf24", font=("Segoe UI", 12, "bold")).pack(side="left")
     tk.Label(hdr, text="Entrée = Lancer  •  Échap = Fermer", bg=BG_D, fg=MUTED_D, font=("Segoe UI", 8)).pack(side="right")
 
     r1 = tk.Frame(inner, bg=BG_D)
@@ -2931,6 +3321,14 @@ def run_dice_dialog_window(b64_payload: str, auto_close_ms: int = 0):
     ent_bon.insert(0, default_bonus)
     ent_bon.pack(anchor="w")
 
+    def _on_skill_change(_ev=None):
+        sk = var_sk.get()
+        if sk in sheet_skills:
+            ent_bon.delete(0, "end")
+            ent_bon.insert(0, str(int(sheet_skills.get(sk, 0) or 0)))
+
+    cmb_sk.bind("<<ComboboxSelected>>", _on_skill_change)
+
     r2 = tk.Frame(inner, bg=BG_D)
     r2.pack(fill="x", pady=(0, 12))
     c_int = _mk_col(r2, "INTENTION RP (CE QUE TU TENTES D'OBTENIR)", padx=(0, 0), expand=True)
@@ -2941,9 +3339,17 @@ def run_dice_dialog_window(b64_payload: str, auto_close_ms: int = 0):
     r3.pack(fill="x")
     var_react = tk.BooleanVar(value=True)
     tk.Checkbutton(
-        r3, text="Faire réagir le PNJ au jet", variable=var_react,
+        r3, text="Réaction PNJ", variable=var_react,
         bg=BG_D, fg=FG_D, selectcolor=INP_D, activebackground=BG_D, font=("Segoe UI", 9),
     ).pack(side="left")
+    var_adv = tk.BooleanVar(value=False)
+    chk_adv = tk.Checkbutton(
+        r3, text=f"✨ Avantage 2d20 ({inspiration})", variable=var_adv,
+        bg=BG_D, fg="#fbbf24" if inspiration > 0 else MUTED_D, selectcolor=INP_D,
+        activebackground=BG_D, font=("Segoe UI", 9, "bold" if inspiration > 0 else "normal"),
+        state="normal" if inspiration > 0 else "disabled",
+    )
+    chk_adv.pack(side="left", padx=(8, 0))
 
     def _restore_skyrim_focus():
         if sky_hwnd:
@@ -2983,6 +3389,7 @@ def run_dice_dialog_window(b64_payload: str, auto_close_ms: int = 0):
             "bonus": bon_val,
             "dc": dc_val,
             "dc_mode": dc_mode,
+            "use_advantage": bool(var_adv.get()),
             "intent": int_val,
             "trigger_npc": react_val,
         }).encode("utf-8")
@@ -3344,9 +3751,11 @@ def hotkey_watcher_loop(state: CoopState, stop_event: threading.Event):
                     last_trigger_ts = now
                     nearest_npc = _detect_nearest_npc_15m(state.cfg)
                     skill = str(state.cfg.get("dice_hotkey_skill", "Persuasion") or "Persuasion")
-                    bonus = int(state.cfg.get("dice_hotkey_bonus", 0) or 0)
+                    me_p = str(read_live_strings(state.cfg).get("local_player") or state.cfg.get("player_name") or "Aventurier").strip()
+                    my_sh = state.get_jdr_sheet(me_p)
+                    bonus = int((my_sh.get("skills") or {}).get(skill, state.cfg.get("dice_hotkey_bonus", 0)) or 0)
                     print(f"[HOTKEY {dice_hk_raw}] Ouverture fenetre d20 en jeu (cible={nearest_npc or 'aucune'})")
-                    spawn_dice_dialog_async(state.cfg, nearest_npc, skill, bonus)
+                    spawn_dice_dialog_async(state.cfg, nearest_npc, skill, bonus, sheet=my_sh)
 
             elif mj_down and not was_mj_down and (now - last_trigger_ts > 0.7):
                 if _is_skyrim_foreground():
