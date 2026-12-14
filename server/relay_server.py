@@ -28,7 +28,9 @@ import uuid
 
 MAX_BODY_BYTES = 7_500_000  # 7.5 Mo (permet les voix .wav en base64)
 MAX_EVENTS_PER_ROOM = 120
-LONG_POLL_TIMEOUT_SEC = 25.0
+LONG_POLL_TIMEOUT_SEC = 12.0
+MAX_BATCH_BYTES = 950_000
+AUDIO_RETENTION_SEC = 35.0
 MEMBER_TTL_SEC = 45.0
 SERVER_ID = uuid.uuid4().hex[:12]
 PERSIST_DIR = os.environ.get(
@@ -203,11 +205,25 @@ class RoomState:
                     if e["seq"] > since_seq and e["sender_id"] != sender_id
                 ]
                 if pending:
-                    return pending, self.seq
+                    now = time.time()
+                    batch = []
+                    approx_bytes = 0
+                    for ev in pending:
+                        pl = ev.get("payload")
+                        # Evite d'envoyer des Mo de vieil audio lors d'une reconnexion tardive (> 35s)
+                        if isinstance(pl, dict) and pl.get("audio_b64") and (now - float(ev.get("ts", now))) > AUDIO_RETENTION_SEC:
+                            pl = dict(pl, audio_b64=None)
+                            ev = dict(ev, payload=pl)
+                        ev_sz = len(str(pl.get("audio_b64") or "")) + len(str(pl.get("wav_b64") or "")) + 512 if isinstance(pl, dict) else 512
+                        if batch and (approx_bytes + ev_sz > MAX_BATCH_BYTES or len(batch) >= 6):
+                            return batch, batch[-1]["seq"]
+                        batch.append(ev)
+                        approx_bytes += ev_sz
+                    return batch, self.seq
                 rem = deadline - time.time()
                 if rem <= 0:
                     return [], self.seq
-                self.cond.wait(timeout=min(rem, 5.0))
+                self.cond.wait(timeout=min(rem, 4.0))
 
     def acquire_npc_lock(self, npc_name: str, owner: str, ttl_sec: float = 4.0):
         key = str(npc_name or "").strip().lower()
@@ -275,12 +291,15 @@ class RelayHandler(http.server.BaseHTTPRequestHandler):
 
     def _send_json(self, code: int, obj: dict):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
 
     def _extract_token(self, qs: dict) -> str:
         hdr = self.headers.get("X-Room-Token") or self.headers.get("X-Coop-Token") or ""

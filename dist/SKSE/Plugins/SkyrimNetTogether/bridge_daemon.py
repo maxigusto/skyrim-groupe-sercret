@@ -819,9 +819,9 @@ def relay_poll_loop(state: CoopState, stop_event: threading.Event):
                 except Exception:
                     pass
 
-            ev_url = f"{base}/room/{room}/events?since={since_seq}&client_id={RELAY_CLIENT_ID}&player={player_q}&timeout=25"
+            ev_url = f"{base}/room/{room}/events?since={since_seq}&client_id={RELAY_CLIENT_ID}&player={player_q}&timeout=12"
             req2 = urllib.request.Request(ev_url, headers=headers)
-            with urllib.request.urlopen(req2, timeout=35) as r2:
+            with urllib.request.urlopen(req2, timeout=25) as r2:
                 res = json.loads(r2.read().decode("utf-8", errors="ignore"))
             srv_id = str(res.get("server_id", "") or "")
             srv_seq = int(res.get("seq", since_seq) or 0)
@@ -1166,10 +1166,15 @@ def db_watcher_loop(state: CoopState, stop_event: threading.Event):
     last_audio_ts = time.time()
 
     print(f"[WATCHER] Surveillance SQLite SkyrimNet active (dialogues + memories + diaries)...")
+    warned_no_db = False
     while not stop_event.is_set():
         try:
             db = find_latest_db(cfg)
+            if not db and not warned_no_db:
+                warned_no_db = True
+                print(f"[WATCHER ATTENTION] Aucune base SkyrimNet-*.db trouvee dans '{cfg.get('skyrimnet_overwrite_dir', '')}' ! Verifie le dossier overwrite MO2 dans Configuration.")
             if db:
+                warned_no_db = False
                 if db != last_db:
                     last_db = db
                     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
@@ -1890,6 +1895,42 @@ def apply_friend_voice_locally(cfg, names: list, kind: str, voice_id: str = "", 
     return False
 
 
+def _compact_voice_wav_bytes(raw_wav: bytes, max_sec: float = 8.0) -> bytes:
+    """Reduit un gros WAV stereo/48kHz (ex: 2.2 Mo) en mono 24 kHz 16-bit <= 8s (~384 Ko) pour un transfert instantane."""
+    if len(raw_wav) <= 420_000:
+        return raw_wav
+    try:
+        import array as _arr
+        import io as _io
+        import wave as _wv
+        with _wv.open(_io.BytesIO(raw_wav), "rb") as wr:
+            nch = wr.getnchannels()
+            sw = wr.getsampwidth()
+            fr = wr.getframerate()
+            max_frames = int(fr * max_sec)
+            frames = wr.readframes(min(wr.getnframes(), max_frames))
+        if sw != 2 or nch < 1:
+            return raw_wav
+        samples = _arr.array("h")
+        samples.frombytes(frames)
+        if nch > 1:
+            samples = _arr.array("h", (samples[i] for i in range(0, len(samples), nch)))
+        if fr > 24000:
+            step = fr / 24000.0
+            n_out = int(len(samples) / step)
+            samples = _arr.array("h", (samples[min(len(samples) - 1, int(i * step))] for i in range(n_out)))
+            fr = 24000
+        out_io = _io.BytesIO()
+        with _wv.open(out_io, "wb") as ww:
+            ww.setnchannels(1)
+            ww.setsampwidth(2)
+            ww.setframerate(fr)
+            ww.writeframes(samples.tobytes())
+        return out_io.getvalue()
+    except Exception:
+        return raw_wav
+
+
 def build_my_voice_sync_payload(cfg) -> dict:
     my_v = cfg.get("my_voice") or {}
     kind = str(my_v.get("kind", "")).strip()
@@ -1913,7 +1954,7 @@ def build_my_voice_sync_payload(cfg) -> dict:
     wav_path = str(my_v.get("wav_path", "")).strip()
     if not wav_path or not os.path.isfile(wav_path):
         return {}
-    raw = open(wav_path, "rb").read()
+    raw = _compact_voice_wav_bytes(open(wav_path, "rb").read(), max_sec=8.0)
     if len(raw) > 4_500_000 or raw[:4] != b"RIFF":
         print(f"[VOIX CUSTOM] Attention: '{wav_path}' doit etre un .wav valide <= 4.5 Mo.")
         return {}
