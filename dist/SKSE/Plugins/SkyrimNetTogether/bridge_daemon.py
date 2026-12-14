@@ -38,9 +38,23 @@ try:
 except ImportError:
     winsound = None
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if getattr(sys, "frozen", False):
+    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 STATE_PATH = os.path.join(BASE_DIR, "coop_state.json")
+
+
+def _build_self_daemon_cmd(*extra_args) -> list:
+    """Construit la commande pour lancer un sous-processus (overlay d20, popup Shift+G / Shift+H),
+    compatible a la fois en mode script Python (.py) et en executable unique (.exe PyInstaller)."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable, *extra_args]
+    py_exe = sys.executable
+    pyw = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
+    runner = pyw if os.path.isfile(pyw) else py_exe
+    return [runner, os.path.abspath(__file__), *extra_args]
 
 
 def load_config():
@@ -80,11 +94,19 @@ def _setup_file_logging():
         fh = open(log_fp, "a", encoding="utf-8", buffering=1)
         fh.write(f"\n===== Demarrage {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
 
+        if sys.__stdout__ and hasattr(sys.__stdout__, "reconfigure"):
+            try:
+                sys.__stdout__.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+            except Exception:
+                pass
+
         class _Tee:
             def write(self, s):
                 try:
                     if sys.__stdout__:
                         sys.__stdout__.write(s)
+                        if "\n" in s:
+                            sys.__stdout__.flush()
                 except Exception:
                     pass
                 try:
@@ -2874,10 +2896,7 @@ def spawn_dice_overlay_async(cfg: dict, roll_info: dict):
         return
     try:
         b64 = base64.b64encode(json.dumps(roll_info, ensure_ascii=False).encode("utf-8")).decode("ascii")
-        py_exe = sys.executable
-        pyw = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
-        runner = pyw if os.path.isfile(pyw) else py_exe
-        cmd = [runner, os.path.abspath(__file__), "--dice-overlay", b64]
+        cmd = _build_self_daemon_cmd("--dice-overlay", b64)
         if not bool(cfg.get("play_remote_audio", True)):
             cmd.append("--mute")
         subprocess.Popen(cmd, cwd=BASE_DIR, creationflags=0x08000000)
@@ -3294,11 +3313,8 @@ def spawn_dice_dialog_async(cfg: dict, nearest_npc: str, default_skill: str, def
             "jdr_level": int(sh.get("level", 1) or 1),
         }
         b64 = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
-        py_exe = sys.executable
-        pyw = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
-        runner = pyw if os.path.isfile(pyw) else py_exe
         _DICE_DIALOG_PROC = subprocess.Popen(
-            [runner, os.path.abspath(__file__), "--dice-dialog", b64],
+            _build_self_daemon_cmd("--dice-dialog", b64),
             cwd=BASE_DIR,
             creationflags=0x08000000,
         )
@@ -3323,11 +3339,8 @@ def spawn_mj_dialog_async(state: CoopState, nearest_npc: str):
             "mj_model": str(cfg.get("mj_model", "deepseek/deepseek-v3.2") or "deepseek/deepseek-v3.2"),
         }
         b64 = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
-        py_exe = sys.executable
-        pyw = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
-        runner = pyw if os.path.isfile(pyw) else py_exe
         _MJ_DIALOG_PROC = subprocess.Popen(
-            [runner, os.path.abspath(__file__), "--mj-dialog", b64],
+            _build_self_daemon_cmd("--mj-dialog", b64),
             cwd=BASE_DIR,
             creationflags=0x08000000,
         )

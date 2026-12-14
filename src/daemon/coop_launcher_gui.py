@@ -40,7 +40,10 @@ if sys.platform == "win32":
         except Exception:
             pass
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if getattr(sys, "frozen", False):
+    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 DAEMON_SCRIPT = os.path.join(BASE_DIR, "bridge_daemon.py")
 
@@ -2276,9 +2279,15 @@ class CoopLauncherApp:
         if self.daemon_proc and self.daemon_proc.poll() is None:
             return
         try:
+            if getattr(sys, "frozen", False):
+                cmd = [sys.executable, "--daemon"]
+            else:
+                cmd = [sys.executable, "-u", DAEMON_SCRIPT]
+            child_env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
             self.daemon_proc = subprocess.Popen(
-                [sys.executable, "-u", DAEMON_SCRIPT],
+                cmd,
                 cwd=BASE_DIR,
+                env=child_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -2295,11 +2304,26 @@ class CoopLauncherApp:
 
     def stop_daemon(self):
         if self.daemon_proc and self.daemon_proc.poll() is None:
-            self.daemon_proc.terminate()
+            pid = self.daemon_proc.pid
+            if sys.platform == "win32" and pid:
+                try:
+                    subprocess.call(
+                        ["taskkill", "/F", "/T", "/PID", str(pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=0x08000000,
+                    )
+                except Exception:
+                    self.daemon_proc.terminate()
+            else:
+                self.daemon_proc.terminate()
             try:
                 self.daemon_proc.wait(timeout=3)
             except Exception:
-                self.daemon_proc.kill()
+                try:
+                    self.daemon_proc.kill()
+                except Exception:
+                    pass
         self.daemon_proc = None
         self.btn_toggle_daemon.configure(text="▶   DÉMARRER LA PASSERELLE", bg=GREEN, activebackground=GREEN_HOVER)
         self.btn_toggle_daemon._base_bg = GREEN
@@ -2668,10 +2692,14 @@ def _ensure_admin_for_skyrim_uipi():
     try:
         if ctypes.windll.shell32.IsUserAnAdmin():
             return
-        py_exe = sys.executable
-        pyw = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
-        runner = pyw if os.path.isfile(pyw) else py_exe
-        params = f'"{os.path.abspath(__file__)}" --elevated'
+        if getattr(sys, "frozen", False):
+            runner = sys.executable
+            params = "--elevated"
+        else:
+            py_exe = sys.executable
+            pyw = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
+            runner = pyw if os.path.isfile(pyw) else py_exe
+            params = f'"{os.path.abspath(__file__)}" --elevated'
         rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", runner, params, BASE_DIR, 1)
         if int(rc) > 32:
             sys.exit(0)
