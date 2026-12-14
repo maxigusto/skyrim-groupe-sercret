@@ -57,32 +57,97 @@ def _build_self_daemon_cmd(*extra_args) -> list:
     return [runner, os.path.abspath(__file__), *extra_args]
 
 
+def auto_detect_mo2_overwrite_base(current_base_dir: str) -> str:
+    """Detecte automatiquement le dossier 'overwrite' de Mod Organizer 2 (instance AppData ou portable)."""
+    candidates = [
+        os.path.normpath(os.path.join(current_base_dir, "..", "..", "..", "..", "overwrite")),
+    ]
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        candidates.append(os.path.join(local_app, "ModOrganizer", "Skyrim Special Edition", "overwrite"))
+        mod_org_root = os.path.join(local_app, "ModOrganizer")
+        if os.path.isdir(mod_org_root):
+            try:
+                for sub in os.listdir(mod_org_root):
+                    candidates.append(os.path.join(mod_org_root, sub, "overwrite"))
+            except Exception:
+                pass
+    for drv in ("C:\\", "D:\\", "E:\\", "F:\\"):
+        for folder in (
+            "Games\\mod skyrim\\overwrite",
+            "ModOrganizer2\\overwrite",
+            "MO2\\overwrite",
+            "Games\\MO2\\overwrite",
+            "Games\\ModOrganizer2\\overwrite",
+            "Skyrim\\MO2\\overwrite",
+            "skyrim\\overwrite",
+        ):
+            candidates.append(os.path.join(drv, folder))
+    for cand in candidates:
+        if os.path.isdir(os.path.join(cand, "SKSE", "Plugins", "SkyrimNet")):
+            return os.path.normpath(cand)
+    for cand in candidates:
+        if os.path.isdir(cand):
+            return os.path.normpath(cand)
+    return ""
+
+
+def _ensure_valid_mo2_paths(cfg: dict) -> bool:
+    """Remplit automatiquement skyrimnet_overwrite_dir / storage_util_dir si vides ou inexistants."""
+    changed = False
+    sn_ov = str(cfg.get("skyrimnet_overwrite_dir", "") or "").strip()
+    su_ov = str(cfg.get("storage_util_dir", "") or "").strip()
+    if not sn_ov or not os.path.isdir(sn_ov):
+        ov_base = auto_detect_mo2_overwrite_base(BASE_DIR)
+        if ov_base:
+            new_sn = os.path.join(ov_base, "SKSE", "Plugins", "SkyrimNet")
+            new_su = os.path.join(ov_base, "SKSE", "Plugins", "StorageUtilData")
+            cfg["skyrimnet_overwrite_dir"] = new_sn
+            if not su_ov or not os.path.isdir(su_ov):
+                cfg["storage_util_dir"] = new_su
+            changed = True
+            print(f"[AUTO-MO2] Dossier overwrite detecte automatiquement : {ov_base}")
+    return changed
+
+
 def load_config():
     # utf-8-sig : tolere un BOM UTF-8 (Notepad / PowerShell 5) sans planter au demarrage
+    created = False
     if os.path.exists(CONFIG_PATH):
         with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
-            return json.load(f)
-    ex_path = os.path.join(BASE_DIR, "config.example.json")
-    if os.path.exists(ex_path):
-        with open(ex_path, "r", encoding="utf-8-sig") as f:
             cfg = json.load(f)
     else:
-        cfg = {
-            "role": "client",
-            "sync_mode": "option_a",
-            "transport_mode": "relay",
-            "relay_url": "https://skyrimnet-coop-relay-v2.onrender.com",
-            "relay_room": "tamriel-coop",
-            "player_name": "Aventurier",
-            "listen_host": "127.0.0.1",
-            "listen_port": 8765,
-            "skyrimnet_url": "http://127.0.0.1:8080",
-        }
-    try:
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+        created = True
+        ex_path = os.path.join(BASE_DIR, "config.example.json")
+        if os.path.exists(ex_path):
+            with open(ex_path, "r", encoding="utf-8-sig") as f:
+                cfg = json.load(f)
+        else:
+            cfg = {
+                "role": "client",
+                "sync_mode": "option_a",
+                "transport_mode": "relay",
+                "relay_url": "https://skyrimnet-coop-relay-v2.onrender.com",
+                "relay_room": "tamriel-coop",
+                "player_name": "Aventurier",
+                "listen_host": "127.0.0.1",
+                "listen_port": 8765,
+                "skyrimnet_url": "http://127.0.0.1:8080",
+                "skyrimnet_overwrite_dir": "",
+                "storage_util_dir": "",
+                "play_remote_audio": True,
+                "show_dice_overlay": True,
+                "dice_hotkey": "Shift+G",
+                "dice_hotkey_dc": "Normal (12)",
+                "mj_hotkey": "Shift+H",
+                "hear_distance_m": 20.0,
+            }
+    if _ensure_valid_mo2_paths(cfg) or created:
+        try:
+            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
     return cfg
 
 
@@ -612,7 +677,7 @@ def send_via_relay(cfg, endpoint: str, payload: dict) -> bool:
     url = f"{base}/room/{room}/publish"
     body = json.dumps({
         "client_id": RELAY_CLIENT_ID,
-        "player": str(cfg.get("player_name", "Aventurier")),
+        "player": effective_player_name(cfg),
         "endpoint": endpoint,
         "payload": payload,
     }).encode("utf-8")
@@ -700,6 +765,7 @@ def relay_poll_loop(state: CoopState, stop_event: threading.Event):
 
     while not stop_event.is_set():
         try:
+            player_q = urllib.parse.quote(effective_player_name(cfg))
             headers = _relay_headers(cfg)
             if not caught_up:
                 cu_url = f"{base}/room/{room}/catchup?client_id={RELAY_CLIENT_ID}&player={player_q}"
@@ -919,14 +985,32 @@ def read_live_strings(cfg):
     return {k: v for k, v in st.items() if isinstance(v, str)}
 
 
+def effective_player_name(cfg) -> str:
+    """Renvoie le vrai nom du personnage en jeu si config.json contient encore la valeur generique."""
+    raw = str(cfg.get("player_name", "") or "").strip()
+    if not raw or raw.lower() in ("aventurier", "nomdetonperso", "player"):
+        live = str(read_live_strings(cfg).get("local_player", "") or "").strip()
+        if live and live.lower() != "player":
+            return live
+    return raw or "Aventurier"
+
+
 def find_latest_db(cfg):
-    db_dir = os.path.join(cfg["skyrimnet_overwrite_dir"], "data")
+    sn_ov = str(cfg.get("skyrimnet_overwrite_dir", "") or "").strip()
+    if not sn_ov or not os.path.isdir(sn_ov):
+        _ensure_valid_mo2_paths(cfg)
+        sn_ov = str(cfg.get("skyrimnet_overwrite_dir", "") or "").strip()
+    if not sn_ov:
+        return None
+    db_dir = os.path.join(sn_ov, "data")
     dbs = sorted(glob.glob(os.path.join(db_dir, "SkyrimNet-*.db")), key=os.path.getmtime, reverse=True)
     return dbs[0] if dbs else None
 
 
 def find_latest_tts_wav(cfg, since_ts):
-    ov = cfg["skyrimnet_overwrite_dir"]
+    ov = str(cfg.get("skyrimnet_overwrite_dir", "") or "").strip()
+    if not ov:
+        return None
     best = None
     best_mt = since_ts
     for sub in ("cache", "audio", "tts_cache", "temp"):
@@ -1116,16 +1200,22 @@ def db_watcher_loop(state: CoopState, stop_event: threading.Event):
                         except Exception:
                             continue
                         if is_relayable_dialogue_event(etype, d):
-                            live_local = read_live_strings(cfg).get("local_player") or local_player
-                            speaker = d.get("speaker") or "?"
-                            listener = d.get("listener") or live_local
+                            live_local = effective_player_name(cfg)
+                            raw_spk = str(d.get("speaker") or "").strip()
+                            raw_lst = str(d.get("listener") or "").strip()
                             text = str(d.get("dialogue", "")).strip()
                             if not text:
                                 continue
-                            if speaker == "Player":
-                                speaker = live_local
-                            if listener == "Player":
-                                listener = live_local
+                            speaker = live_local if raw_spk in ("", "Player") else raw_spk
+                            if raw_lst in ("", "Player") or (speaker == live_local and raw_lst == live_local):
+                                if speaker == live_local:
+                                    # Push-to-Talk ouvert SkyrimNet 1.4.2 : listener est vide -> cible le PNJ proche (ex: Embry)
+                                    # sinon 'Proximité' (ne JAMAIS mettre Maxou->Maxou sinon le filtre cherche un PNJ nomme Maxou !)
+                                    listener = _detect_nearest_npc_15m(cfg) or "Proximité"
+                                else:
+                                    listener = live_local
+                            else:
+                                listener = raw_lst
                             added = state.add_dialogue(speaker, listener, text, live_local)
                             if added:
                                 npc_name = resolve_heard_npc_name(speaker, listener, live_local, cfg)
@@ -1358,7 +1448,16 @@ def is_actor_near(cfg, actor_name, max_dist_m):
     if max_dist_m is None or max_dist_m <= 0:
         return True
     target = _norm_name(actor_name)
-    if not target:
+    if not target or target in ("proximite", "groupe", "tous") or is_known_human_name(cfg, actor_name):
+        # Parole ouverte a proximite sans PNJ cible precis : audible si un compagnon humain est dans la zone (ou inconnu)
+        try:
+            pstate = read_live_papyrus_state(cfg)
+            if isinstance(pstate, dict) and isinstance(pstate.get("int"), dict) and "remote_count" in pstate["int"]:
+                if int(pstate["int"]["remote_count"] or 0) == 0:
+                    print("[PROXIMITE] Parole ouverte mais aucun compagnon humain proche (remote_count=0) -> hors de portee")
+                    return False
+        except Exception:
+            pass
         return True
 
     # 1) Distance reelle du PNJ autour du joueur local via l'API SkyrimNet (compat 1.4.2 + fallback 1.3.1)
@@ -1767,10 +1866,10 @@ def build_my_voice_sync_payload(cfg) -> dict:
     if kind not in ("wav", "preset"):
         return {}
     cfg_name = str(cfg.get("player_name", "")).strip()
-    live_name = str(read_live_papyrus_state(cfg).get("string", {}).get("local_player", "")).strip()
+    live_name = str(read_live_strings(cfg).get("local_player", "")).strip()
     aliases = []
     for n in (live_name, cfg_name):
-        if n and n not in aliases:
+        if n and n not in aliases and not (live_name and n.lower() in ("aventurier", "nomdetonperso", "player")):
             aliases.append(n)
     if not aliases:
         return {}

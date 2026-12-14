@@ -136,6 +136,40 @@ def http_post_json(url, payload, timeout=3.0):
         return json.loads(r.read().decode("utf-8", errors="ignore"))
 
 
+def auto_detect_mo2_overwrite_base(current_base_dir: str) -> str:
+    candidates = [
+        os.path.normpath(os.path.join(current_base_dir, "..", "..", "..", "..", "overwrite")),
+    ]
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        candidates.append(os.path.join(local_app, "ModOrganizer", "Skyrim Special Edition", "overwrite"))
+        mod_org_root = os.path.join(local_app, "ModOrganizer")
+        if os.path.isdir(mod_org_root):
+            try:
+                for sub in os.listdir(mod_org_root):
+                    candidates.append(os.path.join(mod_org_root, sub, "overwrite"))
+            except Exception:
+                pass
+    for drv in ("C:\\", "D:\\", "E:\\", "F:\\"):
+        for folder in (
+            "Games\\mod skyrim\\overwrite",
+            "ModOrganizer2\\overwrite",
+            "MO2\\overwrite",
+            "Games\\MO2\\overwrite",
+            "Games\\ModOrganizer2\\overwrite",
+            "Skyrim\\MO2\\overwrite",
+            "skyrim\\overwrite",
+        ):
+            candidates.append(os.path.join(drv, folder))
+    for cand in candidates:
+        if os.path.isdir(os.path.join(cand, "SKSE", "Plugins", "SkyrimNet")):
+            return os.path.normpath(cand)
+    for cand in candidates:
+        if os.path.isdir(cand):
+            return os.path.normpath(cand)
+    return ""
+
+
 def load_config():
     default = {
         "role": "host",
@@ -168,6 +202,16 @@ def load_config():
             default.update(loaded)
         except Exception:
             pass
+    sn_ov = str(default.get("skyrimnet_overwrite_dir", "") or "").strip()
+    if not sn_ov or not os.path.isdir(sn_ov):
+        ov_base = auto_detect_mo2_overwrite_base(BASE_DIR)
+        if ov_base:
+            default["skyrimnet_overwrite_dir"] = os.path.join(ov_base, "SKSE", "Plugins", "SkyrimNet")
+            default["storage_util_dir"] = os.path.join(ov_base, "SKSE", "Plugins", "StorageUtilData")
+            try:
+                save_config(default)
+            except Exception:
+                pass
     return default
 
 
