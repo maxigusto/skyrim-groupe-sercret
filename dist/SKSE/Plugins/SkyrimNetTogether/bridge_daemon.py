@@ -2330,7 +2330,7 @@ def make_handler(state: CoopState):
                 me_p = str(data.get("player") or read_live_strings(state.cfg).get("local_player") or state.cfg.get("player_name") or "Aventurier").strip()
                 ok_u, msg_u, cur_sh = state.update_jdr_sheet(me_p, archetype=data.get("archetype"), skills=data.get("skills"))
                 if not ok_u:
-                    self._send_json(400, {"ok": False, "error": msg_u, "sheet": cur_sh})
+                    self._send_json(200, {"ok": False, "error": msg_u, "sheet": cur_sh})
                     return
                 send_to_peer_async(state.cfg, "/jdr-sheet-sync", {"player": me_p, "sheet": cur_sh, "_forwarded": True})
                 self._send_json(200, {"ok": True, "player": me_p, "sheet": cur_sh})

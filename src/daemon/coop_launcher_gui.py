@@ -1507,6 +1507,25 @@ class CoopLauncherApp:
         self.ent_dice_bonus.delete(0, "end")
         self.ent_dice_bonus.insert(0, str(val))
 
+    def _handle_jdr_sheet_http_error(self, e):
+        import urllib.error
+        if isinstance(e, urllib.error.HTTPError):
+            if e.code == 404:
+                messagebox.showwarning(
+                    "Redémarrage passerelle requis",
+                    "La passerelle qui tourne actuellement est une ancienne version (route /jdr-sheet introuvable).\n\n"
+                    "Clique sur « ⏹ ARRÊTER LA PASSERELLE » puis « ▶ DÉMARRER LA PASSERELLE » dans le Tableau de Bord.",
+                )
+                return
+            try:
+                body = json.loads(e.read().decode("utf-8", errors="ignore"))
+                err_txt = body.get("error") or str(e)
+            except Exception:
+                err_txt = str(e)
+            messagebox.showwarning("Fiche JDR", err_txt)
+            return
+        messagebox.showerror("Passerelle hors ligne", f"Démarre d'abord la passerelle.\n({e})")
+
     def _adjust_jdr_skill(self, skill: str, delta: int):
         port = self.cfg.get("listen_port", 8765)
         me = self.cfg.get("player_name", "")
@@ -1524,7 +1543,7 @@ class CoopLauncherApp:
                 self._render_jdr_sheets({"player": res.get("player", me), "jdr_sheets": self._jdr_sheets_cache})
                 self._sync_dice_bonus_from_sheet()
         except Exception as e:
-            messagebox.showerror("Passerelle hors ligne", f"Démarre d'abord la passerelle.\n({e})")
+            self._handle_jdr_sheet_http_error(e)
 
     def _save_jdr_archetype(self):
         port = self.cfg.get("listen_port", 8765)
@@ -1537,7 +1556,7 @@ class CoopLauncherApp:
                 self._render_jdr_sheets({"player": me, "jdr_sheets": self._jdr_sheets_cache})
                 self._log(f"[FICHE JDR] Archétype enregistré : {arch}")
         except Exception as e:
-            messagebox.showerror("Passerelle hors ligne", f"Démarre d'abord la passerelle.\n({e})")
+            self._handle_jdr_sheet_http_error(e)
 
     def _reset_jdr_sheet(self):
         if not messagebox.askyesno("Réinitialiser les compétences", "Remettre toutes tes compétences JDR à 0 et récupérer tous tes points ?"):
@@ -1551,7 +1570,7 @@ class CoopLauncherApp:
                 self._render_jdr_sheets({"player": me, "jdr_sheets": self._jdr_sheets_cache})
                 self._sync_dice_bonus_from_sheet()
         except Exception as e:
-            messagebox.showerror("Passerelle hors ligne", f"Démarre d'abord la passerelle.\n({e})")
+            self._handle_jdr_sheet_http_error(e)
 
     def _grant_jdr_inspiration(self):
         port = self.cfg.get("listen_port", 8765)
@@ -1563,7 +1582,7 @@ class CoopLauncherApp:
                 self._render_jdr_sheets({"player": self.cfg.get("player_name", ""), "jdr_sheets": self._jdr_sheets_cache})
                 self._log(f"[JDR] +1 Jeton d'Inspiration accordé à {tgt}")
         except Exception as e:
-            messagebox.showerror("Passerelle hors ligne", f"Démarre d'abord la passerelle.\n({e})")
+            self._handle_jdr_sheet_http_error(e)
 
     def _render_jdr_sheets(self, status_data: dict):
         sheets = status_data.get("jdr_sheets")
