@@ -151,6 +151,9 @@ def load_config():
         "skyrimnet_overwrite_dir": "",
         "storage_util_dir": "",
         "play_remote_audio": True,
+        "show_dice_overlay": True,
+        "dice_hotkey": "Shift+G",
+        "mj_hotkey": "Shift+H",
         "hear_distance_m": 20,
         "poll_interval_sec": 0.6,
         "max_shared_history": 15,
@@ -1254,7 +1257,7 @@ class CoopLauncherApp:
         ).pack(anchor="w")
 
         f_dnpc = self._labeled_field(dr1, "PNJ CIBLE", padx=(0, 8), expand=True, fill="x")
-        self.ent_dice_npc = self._make_entry(f_dnpc, width=10)
+        self.ent_dice_npc = self._make_entry(f_dnpc, width=8)
         self.ent_dice_npc.insert(0, "Gerdur")
         self.ent_dice_npc.pack(fill="x")
 
@@ -1264,10 +1267,10 @@ class CoopLauncherApp:
         self.ent_dice_bonus.pack(anchor="w")
 
         f_dhk = self._labeled_field(dr1, "TOUCHE EN JEU", padx=(0, 0))
-        self.var_dice_hotkey = tk.StringVar(value=str(self.cfg.get("dice_hotkey", "G") or "G"))
+        self.var_dice_hotkey = tk.StringVar(value=str(self.cfg.get("dice_hotkey", "Shift+G") or "Shift+G"))
         hk_cmb = ttk.Combobox(
-            f_dhk, textvariable=self.var_dice_hotkey, width=7, state="readonly",
-            values=["G", "Alt+G", "H", "J", "K", "F9", "Aucune"]
+            f_dhk, textvariable=self.var_dice_hotkey, width=8, state="readonly",
+            values=["Shift+G", "Alt+G", "G", "F9", "Aucune"]
         )
         hk_cmb.pack(anchor="w")
         hk_cmb.bind("<<ComboboxSelected>>", lambda _e: self._save_dice_prefs_quick())
@@ -1409,12 +1412,12 @@ class CoopLauncherApp:
 
         opt_row = tk.Frame(top, bg=CARD_SUB, padx=12, pady=8, highlightthickness=1, highlightbackground=BORDER)
         opt_row.pack(fill="x")
-        tk.Label(opt_row, text="Modèle OpenRouter :", bg=CARD_SUB, fg=MUTED, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
+        tk.Label(opt_row, text="Modèle :", bg=CARD_SUB, fg=MUTED, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
         self.var_mj_model = tk.StringVar(value=self.cfg.get("mj_model", "deepseek/deepseek-v3.2"))
         ttk.Combobox(
             opt_row,
             textvariable=self.var_mj_model,
-            width=24,
+            width=22,
             values=[
                 "anthropic/claude-sonnet-4",
                 "anthropic/claude-3.7-sonnet",
@@ -1423,11 +1426,11 @@ class CoopLauncherApp:
                 "google/gemma-4-31b-it",
                 "openai/gpt-4.1",
             ],
-        ).pack(side="left", padx=(0, 14))
+        ).pack(side="left", padx=(0, 12))
         self.var_mj_nospoiler = tk.BooleanVar(value=True)
         tk.Checkbutton(
             opt_row,
-            text="🙈 Mode Sans Spoiler",
+            text="🙈 Sans Spoiler",
             variable=self.var_mj_nospoiler,
             bg=CARD_SUB,
             fg=FG,
@@ -1435,7 +1438,7 @@ class CoopLauncherApp:
             activebackground=CARD_SUB,
             activeforeground=FG,
             font=("Segoe UI", 9),
-        ).pack(side="left", padx=(0, 12))
+        ).pack(side="left", padx=(0, 10))
         self.var_mj_voice = tk.BooleanVar(value=True)
         tk.Checkbutton(
             opt_row,
@@ -1447,7 +1450,21 @@ class CoopLauncherApp:
             activebackground=CARD_SUB,
             activeforeground=FG,
             font=("Segoe UI", 9),
-        ).pack(side="left")
+        ).pack(side="left", padx=(0, 12))
+
+        mj_hk_box = tk.Frame(opt_row, bg=CARD_SUB)
+        mj_hk_box.pack(side="right")
+        tk.Label(mj_hk_box, text="Touche MJ en jeu :", bg=CARD_SUB, fg=SECTION_FG, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
+        self.var_mj_hotkey = tk.StringVar(value=str(self.cfg.get("mj_hotkey", "Shift+H") or "Shift+H"))
+        mj_hk_cmb = ttk.Combobox(
+            mj_hk_box,
+            textvariable=self.var_mj_hotkey,
+            width=8,
+            state="readonly",
+            values=["Shift+H", "Alt+H", "H", "F10", "Aucune"],
+        )
+        mj_hk_cmb.pack(side="left")
+        mj_hk_cmb.bind("<<ComboboxSelected>>", lambda _e: self._save_dice_prefs_quick())
 
         # Barre de saisie en bas (pack side=bottom pour rester toujours visible)
         inp = self._make_card(p, padx=16, pady=10)
@@ -1484,8 +1501,9 @@ class CoopLauncherApp:
         self.mj_out_box.tag_config("muted", foreground=MUTED)
         self.mj_out_box.insert(
             "end",
-            "🧙 MJ IA prêt.\nDonne-lui une consigne en bas ou utilise un bouton rapide ci-dessus "
-            "(ex: « Crée une intrigue à Rivebois autour de la scierie, sans me spoiler »).\n\n",
+            "🧙 MJ IA prêt.\n"
+            "• En jeu : appuie sur Shift+H pour ouvrir le Menu Rapide MJ par-dessus Skyrim (MJ IA, Narrateur, Pensée PNJ ou Secret à 1 joueur).\n"
+            "• Ici : donne-lui une consigne en bas ou utilise un bouton rapide ci-dessus.\n\n",
             "muted",
         )
 
@@ -1646,7 +1664,9 @@ class CoopLauncherApp:
         if hasattr(self, "var_dice_anim"):
             self.var_dice_anim.set(bool(self.cfg.get("show_dice_overlay", True)))
         if hasattr(self, "var_dice_hotkey"):
-            self.var_dice_hotkey.set(str(self.cfg.get("dice_hotkey", "G") or "G"))
+            self.var_dice_hotkey.set(str(self.cfg.get("dice_hotkey", "Shift+G") or "Shift+G"))
+        if hasattr(self, "var_mj_hotkey"):
+            self.var_mj_hotkey.set(str(self.cfg.get("mj_hotkey", "Shift+H") or "Shift+H"))
         my_v = self.cfg.get("my_voice") or {}
         if hasattr(self, "var_vkind"):
             k = my_v.get("kind", "none")
@@ -1791,6 +1811,8 @@ class CoopLauncherApp:
             self.cfg["show_dice_overlay"] = bool(self.var_dice_anim.get())
         if hasattr(self, "var_dice_hotkey"):
             self.cfg["dice_hotkey"] = self.var_dice_hotkey.get()
+        if hasattr(self, "var_mj_hotkey"):
+            self.cfg["mj_hotkey"] = self.var_mj_hotkey.get()
         if hasattr(self, "var_skill"):
             self.cfg["dice_hotkey_skill"] = self.var_skill.get()
         try:
@@ -1912,6 +1934,8 @@ class CoopLauncherApp:
             self.cfg["show_dice_overlay"] = bool(self.var_dice_anim.get())
         if hasattr(self, "var_dice_hotkey"):
             self.cfg["dice_hotkey"] = self.var_dice_hotkey.get()
+        if hasattr(self, "var_mj_hotkey"):
+            self.cfg["mj_hotkey"] = self.var_mj_hotkey.get()
         if hasattr(self, "var_skill"):
             self.cfg["dice_hotkey_skill"] = self.var_skill.get()
         dev_id, clean_nm = self._selected_mic_id_and_name()

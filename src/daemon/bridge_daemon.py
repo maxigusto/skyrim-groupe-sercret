@@ -2027,10 +2027,33 @@ def make_handler(state: CoopState):
                 self._send_json(200, {"ok": True, "mentioned_npcs": mentioned})
                 return
 
+            if self.path == "/mj-whisper":
+                target_player = str(data.get("target_player", "")).strip()
+                text = str(data.get("text", "")).strip()
+                sender = str(data.get("sender") or state.cfg.get("player_name") or "MJ").strip()
+                cfg_me = str(state.cfg.get("player_name", "")).strip().lower()
+                live_me = str(read_live_strings(state.cfg).get("local_player", "")).strip().lower()
+                tgt_low = target_player.lower()
+                is_for_me = bool(tgt_low) and tgt_low in {n for n in (cfg_me, live_me) if n}
+                if text and is_for_me:
+                    print(f"[SECRET MJ RECU] Pour {target_player} : {text}")
+                    call_sntb_async(state.cfg, "ShowHudNotification", [f"[Secret MJ] {text}"])
+                if text and target_player and not data.get("_forwarded"):
+                    print(f"[SECRET MJ ENVOYE] -> {target_player} : {text}")
+                    send_to_peer_async(state.cfg, "/mj-whisper", {
+                        "target_player": target_player,
+                        "text": text,
+                        "sender": sender,
+                        "_forwarded": True,
+                    })
+                self._send_json(200, {"ok": True, "delivered_locally": is_for_me, "target_player": target_player})
+                return
+
             if self.path == "/mj-ai":
                 order = str(data.get("order", "")).strip()
                 no_spoiler = bool(data.get("no_spoiler", True))
                 speak_narrator = bool(data.get("speak_narrator", True))
+                notify_hud = bool(data.get("notify_hud", False))
                 req_model = str(data.get("model", "")).strip()
                 if req_model:
                     state.cfg["mj_model"] = req_model
@@ -2048,9 +2071,17 @@ def make_handler(state: CoopState):
                     print(f"[MJ] requete deja traitee ({request_id}) -> retour du cache (aucun nouvel appel LLM)")
                     self._send_json(200, dict(cached, cached_replay=True))
                     return
+                if notify_hud:
+                    call_sntb_async(state.cfg, "ShowHudNotification", ["[MJ IA] Orchestration de la scène en cours..."])
                 res = run_mj_ai_order(state, order, no_spoiler=no_spoiler, speak_narrator=speak_narrator)
                 if res.get("ok"):
                     _mj_cache_put(request_id, res)
+                    if notify_hud and not res.get("applied", {}).get("narrator"):
+                        summary = str(res.get("public_summary") or "Scène mise à jour en coulisses !").strip()
+                        call_sntb_async(state.cfg, "ShowHudNotification", [f"[MJ IA] {summary[:95]}"])
+                elif notify_hud:
+                    err_s = str(res.get("error") or "Erreur OpenRouter").strip()
+                    call_sntb_async(state.cfg, "ShowHudNotification", [f"[MJ IA] Erreur : {err_s[:80]}"])
                 self._send_json(200 if res.get("ok") else 500, res)
                 return
 
@@ -2436,10 +2467,9 @@ def run_dice_overlay_window(b64_payload: str, mute_sfx: bool = False):
     root.mainloop()
 
 
-# ---------------- RACCOURCI CLAVIER EN JEU (TOUCHE G -> FENETRE D20) ----------------
-HOTKEY_VK_MAP = {
+# ---------------- RACCOURCIS CLAVIER EN JEU (SHIFT+G -> D20 / SHIFT+H -> MENU MJ) ----------------
+BASE_KEY_VK_MAP = {
     "G": 0x47,
-    "ALT+G": 0x47,
     "H": 0x48,
     "J": 0x4A,
     "K": 0x4B,
@@ -2450,7 +2480,44 @@ HOTKEY_VK_MAP = {
 }
 
 _DICE_DIALOG_PROC = None
+_MJ_DIALOG_PROC = None
 _SKYRIM_EXES = {"skyrimtogether.exe", "skyrimse.exe", "skyrimvr.exe", "tesv.exe"}
+
+
+def parse_hotkey_spec(raw_spec: str):
+    """Analyse un raccourci comme 'Shift+G', 'Shift+H', 'Alt+G', 'G', 'F9' -> (vk, need_shift, need_alt) ou None."""
+    s = str(raw_spec or "").strip().upper().replace(" ", "")
+    if not s or s in ("AUCUNE", "NONE", "OFF", "DESACTIVE"):
+        return None
+    parts = [p for p in s.split("+") if p]
+    need_shift = False
+    need_alt = False
+    base_key = ""
+    for p in parts:
+        if p in ("SHIFT", "MAJ"):
+            need_shift = True
+        elif p == "ALT":
+            need_alt = True
+        else:
+            base_key = p
+    vk = BASE_KEY_VK_MAP.get(base_key)
+    if not vk:
+        return None
+    return (vk, need_shift, need_alt)
+
+
+def _is_hotkey_pressed(user32, spec) -> bool:
+    """True uniquement si la touche principale ET les modificateurs exacts (Shift/Alt, sans Ctrl) sont enfonces."""
+    if not spec:
+        return False
+    vk, need_shift, need_alt = spec
+    if not (user32.GetAsyncKeyState(vk) & 0x8000):
+        return False
+    if user32.GetAsyncKeyState(0x11) & 0x8000:  # VK_CONTROL
+        return False
+    shift_down = bool(user32.GetAsyncKeyState(0x10) & 0x8000)  # VK_SHIFT
+    alt_down = bool(user32.GetAsyncKeyState(0x12) & 0x8000)    # VK_MENU
+    return (shift_down == need_shift) and (alt_down == need_alt)
 
 
 def _is_skyrim_foreground() -> bool:
@@ -2483,8 +2550,64 @@ def _is_skyrim_foreground() -> bool:
     return False
 
 
+def _detect_nearest_npc_15m(cfg: dict) -> str:
+    try:
+        chars = fetch_skyrimnet_nearby_characters(cfg.get("skyrimnet_url", ""), timeout=1.2)
+        valid = [
+            c for c in (chars or [])
+            if not c.get("isPlayer") and not c.get("isVirtual") and not is_known_human_name(cfg, c.get("name"))
+        ]
+        if valid:
+            valid.sort(key=lambda c: float(c.get("distance", 999999) or 999999))
+            if _api_distance_to_meters(cfg, valid[0].get("distance", 0)) <= 15.0:
+                return str(valid[0].get("name") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _collect_known_players_for_mj(state: CoopState) -> list:
+    """Liste les joueurs connus (amis en priorite, puis joueur local) pour l'aparte secret MJ."""
+    cfg_me = str(state.cfg.get("player_name", "")).strip()
+    live_strs = read_live_strings(state.cfg)
+    live_me = str(live_strs.get("local_player", "")).strip()
+    me_low = {n.lower() for n in (cfg_me, live_me) if n}
+
+    friends = []
+    seen = set()
+
+    def _add(nm: str, target_list: list):
+        clean = str(nm or "").strip()
+        if not clean or clean.lower() in seen:
+            return
+        seen.add(clean.lower())
+        target_list.append(clean)
+
+    for m in (RELAY_STATUS.get("online_members") or []):
+        if isinstance(m, dict):
+            p = str(m.get("player", "")).strip()
+            if p and p.lower() not in me_low:
+                _add(p, friends)
+
+    live_pl = str(live_strs.get("live_players", ""))
+    for m in re.finditer(r"-\s+([^\(\n]+?)\s+\([^)]*compagnon humain", live_pl):
+        p = m.group(1).strip()
+        if p and p.lower() not in me_low:
+            _add(p, friends)
+
+    with state.lock:
+        for p in state.players.keys():
+            if str(p).strip().lower() not in me_low:
+                _add(p, friends)
+
+    result = list(friends)
+    for me in (live_me, cfg_me):
+        _add(me, result)
+    return result
+
+
 def spawn_dice_dialog_async(cfg: dict, nearest_npc: str, default_skill: str, default_bonus: int):
-    """Ouvre la fenetre de jet de de JDR par-dessus Skyrim (exactement les memes champs que le lanceur)."""
+    """Ouvre la fenetre de jet de de JDR par-dessus Skyrim (Shift+G par defaut)."""
     global _DICE_DIALOG_PROC
     if sys.platform != "win32":
         return
@@ -2511,7 +2634,74 @@ def spawn_dice_dialog_async(cfg: dict, nearest_npc: str, default_skill: str, def
         print(f"[D20 DIALOG ERR] {e}")
 
 
-def run_dice_dialog_window(b64_payload: str):
+def spawn_mj_dialog_async(state: CoopState, nearest_npc: str):
+    """Ouvre le Menu Rapide Maitre du Jeu par-dessus Skyrim (Shift+H par defaut)."""
+    global _MJ_DIALOG_PROC
+    if sys.platform != "win32":
+        return
+    if _MJ_DIALOG_PROC is not None and _MJ_DIALOG_PROC.poll() is None:
+        return  # deja ouvert
+    try:
+        cfg = state.cfg
+        payload = {
+            "port": int(cfg.get("listen_port", 8765)),
+            "token": _auth_token(cfg),
+            "target_npc": nearest_npc,
+            "known_players": _collect_known_players_for_mj(state),
+            "mj_model": str(cfg.get("mj_model", "deepseek/deepseek-v3.2") or "deepseek/deepseek-v3.2"),
+        }
+        b64 = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        py_exe = sys.executable
+        pyw = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
+        runner = pyw if os.path.isfile(pyw) else py_exe
+        _MJ_DIALOG_PROC = subprocess.Popen(
+            [runner, os.path.abspath(__file__), "--mj-dialog", b64],
+            cwd=BASE_DIR,
+            creationflags=0x08000000,
+        )
+    except Exception as e:
+        print(f"[MJ DIALOG ERR] {e}")
+
+
+def _install_hotkey_bleed_guard(root, blocked_keys=("G", "H"), guard_sec: float = 0.25):
+    """Empeche le maintien initial de Shift+G / Shift+H d'ecrire 'G' ou 'H' dans le champ texte a l'ouverture."""
+    t_open = time.perf_counter()
+    blocked = {k.upper() for k in blocked_keys}
+
+    def _on_key(ev):
+        if (time.perf_counter() - t_open) < guard_sec:
+            ks = str(getattr(ev, "keysym", "") or "").upper()
+            ch = str(getattr(ev, "char", "") or "").upper()
+            if ks in blocked or ch in blocked:
+                return "break"
+        return None
+
+    root.bind_all("<KeyPress>", _on_key, add="+")
+
+
+def _bring_popup_over_skyrim(root, focus_widget=None):
+    """Force l'affichage et le focus clavier par-dessus Skyrim DX11 Borderless."""
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetParent(root.winfo_id()) or root.winfo_id()
+        user32.keybd_event(0x12, 0, 0, 0)
+        user32.keybd_event(0x12, 0, 0x0002, 0)
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)
+        user32.SwitchToThisWindow(hwnd, True)
+        user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+    try:
+        root.lift()
+        root.focus_force()
+        if focus_widget is not None:
+            focus_widget.focus_set()
+    except Exception:
+        pass
+
+
+def run_dice_dialog_window(b64_payload: str, auto_close_ms: int = 0):
     """Fenetre flottante sombre & or pour lancer un jet d20 directement depuis Skyrim (Entree = lancer, Echap = fermer)."""
     import tkinter as tk
     from tkinter import ttk
@@ -2535,6 +2725,13 @@ def run_dice_dialog_window(b64_payload: str):
     FG_D = "#f8fafc"
     MUTED_D = "#94a3b8"
 
+    sky_hwnd = 0
+    if not auto_close_ms:
+        try:
+            sky_hwnd = ctypes.windll.user32.GetForegroundWindow()
+        except Exception:
+            pass
+
     root = tk.Tk()
     root.title("🎲 Jet de Dés JDR (d20)")
     root.resizable(False, False)
@@ -2545,7 +2742,7 @@ def run_dice_dialog_window(b64_payload: str):
     except Exception:
         pass
 
-    W, H = 500, 265
+    W, H = 520, 270
     sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
     root.geometry(f"{W}x{H}+{(sw - W)//2}+{(sh - H)//2 - 40}")
 
@@ -2594,7 +2791,7 @@ def run_dice_dialog_window(b64_payload: str):
     r2 = tk.Frame(inner, bg=BG_D)
     r2.pack(fill="x", pady=(0, 12))
     c_int = _mk_col(r2, "INTENTION RP (CE QUE TU TENTES D'OBTENIR)", padx=(0, 0), expand=True)
-    ent_int = _mk_entry(c_int, 40)
+    ent_int = _mk_entry(c_int, 34)
     ent_int.pack(fill="x")
 
     r3 = tk.Frame(inner, bg=BG_D)
@@ -2605,15 +2802,18 @@ def run_dice_dialog_window(b64_payload: str):
         bg=BG_D, fg=FG_D, selectcolor=INP_D, activebackground=BG_D, font=("Segoe UI", 9),
     ).pack(side="left")
 
+    def _restore_skyrim_focus():
+        if sky_hwnd:
+            try:
+                ctypes.windll.user32.SetForegroundWindow(sky_hwnd)
+            except Exception:
+                pass
+
     def _close_and_restore(_ev=None):
         try:
             root.destroy()
         finally:
-            if sky_hwnd:
-                try:
-                    ctypes.windll.user32.SetForegroundWindow(sky_hwnd)
-                except Exception:
-                    pass
+            _restore_skyrim_focus()
 
     def _submit(_ev=None):
         npc_val = ent_npc.get().strip()
@@ -2624,7 +2824,11 @@ def run_dice_dialog_window(b64_payload: str):
         except ValueError:
             bon_val = 0
         react_val = bool(var_react.get())
-        _close_and_restore()
+        try:
+            root.withdraw()
+        except Exception:
+            pass
+        _restore_skyrim_focus()
 
         headers = {"Content-Type": "application/json"}
         if token:
@@ -2642,6 +2846,10 @@ def run_dice_dialog_window(b64_payload: str):
                 r.read()
         except Exception:
             pass
+        try:
+            root.destroy()
+        except Exception:
+            pass
 
     tk.Button(
         r3, text="🎲  Lancer d20", command=_submit, bg="#7c3aed", fg="#ffffff",
@@ -2654,88 +2862,358 @@ def run_dice_dialog_window(b64_payload: str):
 
     root.bind("<Return>", _submit)
     root.bind("<Escape>", _close_and_restore)
+    _install_hotkey_bleed_guard(root, ("G",))
 
-    sky_hwnd = 0
+    root.update_idletasks()
+    if auto_close_ms > 0:
+        req_w, req_h = inner.winfo_reqwidth() + 4, inner.winfo_reqheight() + 4
+        if req_w > W or req_h > H:
+            print(f"[GEOM ERR] dice_dialog overflow: req={req_w}x{req_h} > {W}x{H}")
+            sys.exit(2)
+        root.after(auto_close_ms, root.destroy)
+    else:
+        _bring_popup_over_skyrim(root, ent_int)
+        root.after(60, lambda: _bring_popup_over_skyrim(root, ent_int))
+    root.mainloop()
+
+
+def run_mj_dialog_window(b64_payload: str, auto_close_ms: int = 0):
+    """Menu Rapide Maitre du Jeu en jeu (Shift+H) : MJ IA, Narrateur, Pensee PNJ & Secret a 1 joueur."""
+    import tkinter as tk
+    from tkinter import ttk
+
     try:
-        sky_hwnd = ctypes.windll.user32.GetForegroundWindow()
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
 
-    def _force_front_over_skyrim():
+    info = json.loads(base64.b64decode(b64_payload.encode("ascii")).decode("utf-8"))
+    port = int(info.get("port", 8765))
+    token = str(info.get("token", "") or "")
+    default_npc = str(info.get("target_npc", "") or "Gerdur")
+    known_players = [str(p).strip() for p in (info.get("known_players") or []) if str(p).strip()]
+    mj_model = str(info.get("mj_model", "deepseek/deepseek-v3.2") or "deepseek/deepseek-v3.2")
+
+    BG_M = "#0f172a"
+    CARD_M = "#162033"
+    INP_M = "#0b1120"
+    BORDER_M = "#38bdf8"
+    FG_M = "#f8fafc"
+    MUTED_M = "#94a3b8"
+
+    sky_hwnd = 0
+    if not auto_close_ms:
         try:
-            user32 = ctypes.windll.user32
-            hwnd = user32.GetParent(root.winfo_id()) or root.winfo_id()
-            # Astuce Win32 standard pour contourner le ForegroundLockTimeout sur un jeu DX11 Borderless :
-            # un appui/relachement ALT virtuel + SwitchToThisWindow + HWND_TOPMOST
-            user32.keybd_event(0x12, 0, 0, 0)
-            user32.keybd_event(0x12, 0, 0x0002, 0)
-            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-            user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)
-            user32.SwitchToThisWindow(hwnd, True)
-            user32.SetForegroundWindow(hwnd)
-        except Exception:
-            pass
-        try:
-            root.lift()
-            root.focus_force()
-            ent_int.focus_set()
+            sky_hwnd = ctypes.windll.user32.GetForegroundWindow()
         except Exception:
             pass
 
+    root = tk.Tk()
+    root.title("🧙 Menu Rapide Maître du Jeu")
+    root.resizable(False, False)
+    root.configure(bg=BORDER_M)
+    root.wm_attributes("-topmost", True)
+    try:
+        root.wm_attributes("-toolwindow", True)
+    except Exception:
+        pass
+
+    W, H = 625, 290
+    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+    root.geometry(f"{W}x{H}+{(sw - W)//2}+{(sh - H)//2 - 40}")
+
+    inner = tk.Frame(root, bg=BG_M, padx=18, pady=14)
+    inner.pack(fill="both", expand=True, padx=2, pady=2)
+
+    hdr = tk.Frame(inner, bg=BG_M)
+    hdr.pack(fill="x", pady=(0, 8))
+    tk.Label(hdr, text="🧙  MENU RAPIDE MAÎTRE DU JEU", bg=BG_M, fg=BORDER_M, font=("Segoe UI", 12, "bold")).pack(side="left")
+    tk.Label(hdr, text="Entrée = Envoyer  •  Échap = Fermer", bg=BG_M, fg=MUTED_M, font=("Segoe UI", 8)).pack(side="right")
+
+    # Barre de choix du mode (4 modes JDR)
+    mode_bar = tk.Frame(inner, bg=CARD_M, padx=8, pady=6, highlightthickness=1, highlightbackground="#263349")
+    mode_bar.pack(fill="x", pady=(0, 10))
+    var_mode = tk.StringVar(value="ai")
+
+    def _mk_entry(parent, w=20):
+        return tk.Entry(
+            parent, bg=INP_M, fg=FG_M, insertbackground=FG_M, relief="flat", bd=5,
+            highlightthickness=1, highlightbackground="#334155", highlightcolor="#38bdf8",
+            font=("Segoe UI", 10), width=w,
+        )
+
+    # Conteneur dynamique pour la ligne d'options / cible
+    ctx_holder = tk.Frame(inner, bg=BG_M)
+    ctx_holder.pack(fill="x", pady=(0, 8))
+
+    # Sous-ligne Mode 1 : MJ IA (options + boutons rapides)
+    row_ai = tk.Frame(ctx_holder, bg=BG_M)
+    var_nospoiler = tk.BooleanVar(value=True)
+    var_ai_voice = tk.BooleanVar(value=True)
+    tk.Checkbutton(
+        row_ai, text="🙈 Sans Spoiler", variable=var_nospoiler,
+        bg=BG_M, fg=FG_M, selectcolor=INP_M, activebackground=BG_M, font=("Segoe UI", 9),
+    ).pack(side="left", padx=(0, 10))
+    tk.Checkbutton(
+        row_ai, text="🎙 Voix Narratrice", variable=var_ai_voice,
+        bg=BG_M, fg=FG_M, selectcolor=INP_M, activebackground=BG_M, font=("Segoe UI", 9),
+    ).pack(side="left", padx=(0, 12))
+
+    # Sous-ligne Mode 2 : Narrateur / Lore
+    row_narr = tk.Frame(ctx_holder, bg=BG_M)
+    var_narr_tts = tk.BooleanVar(value=True)
+    var_narr_lore = tk.BooleanVar(value=True)
+    tk.Checkbutton(
+        row_narr, text="🔊 Lire avec la voix Narratrice", variable=var_narr_tts,
+        bg=BG_M, fg=FG_M, selectcolor=INP_M, activebackground=BG_M, font=("Segoe UI", 9),
+    ).pack(side="left", padx=(0, 14))
+    tk.Checkbutton(
+        row_narr, text="📜 Graver dans le Lore Mondial", variable=var_narr_lore,
+        bg=BG_M, fg=FG_M, selectcolor=INP_M, activebackground=BG_M, font=("Segoe UI", 9),
+    ).pack(side="left")
+
+    # Sous-ligne Mode 3 : Pensee PNJ
+    row_th = tk.Frame(ctx_holder, bg=BG_M)
+    tk.Label(row_th, text="PNJ CIBLE :", bg=BG_M, fg=MUTED_M, font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 8))
+    ent_th_npc = _mk_entry(row_th, 22)
+    ent_th_npc.insert(0, default_npc)
+    ent_th_npc.pack(side="left")
+
+    # Sous-ligne Mode 4 : Secret a 1 seul joueur
+    row_wh = tk.Frame(ctx_holder, bg=BG_M)
+    tk.Label(row_wh, text="JOUEUR CIBLE :", bg=BG_M, fg=MUTED_M, font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 8))
+    var_wh_player = tk.StringVar(value=known_players[0] if known_players else "")
+    cmb_wh_player = ttk.Combobox(row_wh, textvariable=var_wh_player, width=20, values=known_players)
+    cmb_wh_player.pack(side="left", padx=(0, 10))
+    tk.Label(row_wh, text="(affiché sur son seul écran)", bg=BG_M, fg=MUTED_M, font=("Segoe UI", 8)).pack(side="left")
+
+    # Champ texte principal
+    lbl_prompt = tk.Label(inner, text="CONSIGNE AU MAÎTRE DU JEU IA", bg=BG_M, fg=MUTED_M, font=("Segoe UI", 8, "bold"))
+    lbl_prompt.pack(anchor="w", pady=(0, 3))
+    ent_main = _mk_entry(inner, 44)
+    ent_main.pack(fill="x", pady=(0, 12))
+
+    def _preset_ai(txt: str):
+        ent_main.delete(0, "end")
+        ent_main.insert(0, txt)
+        ent_main.focus_set()
+
+    tk.Button(
+        row_ai, text="⚡ Événement", bg=CARD_M, fg="#7dd3fc", relief="flat", font=("Segoe UI", 8, "bold"),
+        padx=7, pady=2, cursor="hand2",
+        command=lambda: _preset_ai("Déclenche un événement imprévu immédiat impliquant un PNJ proche."),
+    ).pack(side="right")
+    tk.Button(
+        row_ai, text="🎭 Intrigues", bg=CARD_M, fg="#c4b5fd", relief="flat", font=("Segoe UI", 8, "bold"),
+        padx=7, pady=2, cursor="hand2",
+        command=lambda: _preset_ai("Donne des secrets, alliances ou soupçons cachés aux PNJ proches."),
+    ).pack(side="right", padx=(0, 5))
+    tk.Button(
+        row_ai, text="🗺 Quête", bg=CARD_M, fg="#fde68a", relief="flat", font=("Segoe UI", 8, "bold"),
+        padx=7, pady=2, cursor="hand2",
+        command=lambda: _preset_ai("Crée une quête locale captivante adaptée au lieu et aux PNJ présents."),
+    ).pack(side="right", padx=(0, 5))
+
+    ftr = tk.Frame(inner, bg=BG_M)
+    ftr.pack(fill="x")
+    lbl_hint = tk.Label(ftr, text="", bg=BG_M, fg=MUTED_M, font=("Segoe UI", 8), anchor="w")
+    lbl_hint.pack(side="left")
+
+    def _refresh_mode():
+        for r in (row_ai, row_narr, row_th, row_wh):
+            r.pack_forget()
+        m = var_mode.get()
+        if m == "ai":
+            row_ai.pack(fill="x")
+            lbl_prompt.configure(text="CONSIGNE AU MAÎTRE DU JEU IA (QUÊTE, ÉVÉNEMENT, REBONDISSEMENT)")
+            lbl_hint.configure(text="Le jeu reprend tout de suite pendant que l'IA orchestre en coulisses.")
+        elif m == "narrate":
+            row_narr.pack(fill="x")
+            lbl_prompt.configure(text="TEXTE À NARRER SUR TOUS LES PC (LES PNJ CITÉS RÉAGIRONT)")
+            lbl_hint.configure(text="Diffusé instantanément à tout le salon avec la voix Narratrice.")
+        elif m == "thought":
+            row_th.pack(fill="x")
+            lbl_prompt.configure(text="PENSÉE OU INTENTION SECRÈTE À SOUFFLER AU PNJ")
+            lbl_hint.configure(text="Oriente immédiatement le comportement IA du PNJ sur tous les PC.")
+        else:
+            row_wh.pack(fill="x")
+            lbl_prompt.configure(text="MESSAGE SECRET ([Secret MJ] ...) POUR CE SEUL JOUEUR")
+            lbl_hint.configure(text="Seul le joueur choisi verra ce message s'afficher dans Skyrim.")
+        ent_main.focus_set()
+
+    for val, lbl in (
+        ("ai", "🧙 MJ IA"),
+        ("narrate", "🎙 Narrateur"),
+        ("thought", "✨ Pensée PNJ"),
+        ("whisper", "👁 Secret Joueur"),
+    ):
+        tk.Radiobutton(
+            mode_bar, text=lbl, variable=var_mode, value=val, command=_refresh_mode,
+            bg=CARD_M, fg=FG_M, selectcolor=INP_M, activebackground=CARD_M, activeforeground=BORDER_M,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 14))
+
+    def _restore_skyrim_focus():
+        if sky_hwnd:
+            try:
+                ctypes.windll.user32.SetForegroundWindow(sky_hwnd)
+            except Exception:
+                pass
+
+    def _close_and_restore(_ev=None):
+        try:
+            root.destroy()
+        finally:
+            _restore_skyrim_focus()
+
+    def _submit(_ev=None):
+        txt = ent_main.get().strip()
+        if not txt:
+            return
+        m = var_mode.get()
+        npc_t = ent_th_npc.get().strip()
+        pl_w = var_wh_player.get().strip()
+        if m == "thought" and not npc_t:
+            ent_th_npc.focus_set()
+            return
+        if m == "whisper" and not pl_w:
+            cmb_wh_player.focus_set()
+            return
+
+        if m == "ai":
+            ep = "/mj-ai"
+            payload = {
+                "order": txt,
+                "no_spoiler": bool(var_nospoiler.get()),
+                "speak_narrator": bool(var_ai_voice.get()),
+                "notify_hud": True,
+                "model": mj_model,
+            }
+            req_timeout = 65
+        elif m == "narrate":
+            ep = "/mj-narrate"
+            payload = {
+                "text": txt,
+                "speak_tts": bool(var_narr_tts.get()),
+                "add_to_lore": bool(var_narr_lore.get()),
+            }
+            req_timeout = 8
+        elif m == "thought":
+            ep = "/mj-thought"
+            payload = {"npc": npc_t, "thought": txt}
+            req_timeout = 6
+        else:
+            ep = "/mj-whisper"
+            payload = {"target_player": pl_w, "text": txt}
+            req_timeout = 6
+
+        # Redonne immediatement le focus a Skyrim AVANT l'appel reseau/OpenRouter (0 gel en jeu !)
+        try:
+            root.withdraw()
+        except Exception:
+            pass
+        _restore_skyrim_focus()
+
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["X-Coop-Token"] = token
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}{ep}",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=req_timeout) as r:
+                r.read()
+        except Exception:
+            pass
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+    tk.Button(
+        ftr, text="✨  Envoyer", command=_submit, bg="#0284c7", fg="#ffffff",
+        relief="flat", font=("Segoe UI", 10, "bold"), padx=16, pady=6, cursor="hand2",
+    ).pack(side="right")
+    tk.Button(
+        ftr, text="Annuler", command=_close_and_restore, bg=CARD_M, fg=MUTED_M,
+        relief="flat", font=("Segoe UI", 9), padx=10, pady=6, cursor="hand2",
+    ).pack(side="right", padx=(0, 8))
+
+    root.bind("<Return>", _submit)
+    root.bind("<Escape>", _close_and_restore)
+    _install_hotkey_bleed_guard(root, ("H",))
+    _refresh_mode()
+
     root.update_idletasks()
-    _force_front_over_skyrim()
-    root.after(60, _force_front_over_skyrim)
+    if auto_close_ms > 0:
+        for test_m in ("ai", "narrate", "thought", "whisper"):
+            var_mode.set(test_m)
+            _refresh_mode()
+            root.update_idletasks()
+            req_w, req_h = inner.winfo_reqwidth() + 4, inner.winfo_reqheight() + 4
+            if req_w > W or req_h > H:
+                print(f"[GEOM ERR] mj_dialog ({test_m}) overflow: req={req_w}x{req_h} > {W}x{H}")
+                sys.exit(2)
+        root.after(auto_close_ms, root.destroy)
+    else:
+        _bring_popup_over_skyrim(root, ent_main)
+        root.after(60, lambda: _bring_popup_over_skyrim(root, ent_main))
     root.mainloop()
 
 
 def hotkey_watcher_loop(state: CoopState, stop_event: threading.Event):
-    """Ouvre la fenetre de jet de d20 directement depuis Skyrim (touche G par defaut)."""
+    """Surveille Shift+G (jet de d20) et Shift+H (Menu Rapide MJ) directement depuis Skyrim."""
     if sys.platform != "win32":
         return
     user32 = ctypes.windll.user32
     try:
         if not ctypes.windll.shell32.IsUserAnAdmin():
-            print("[HOTKEY WARN] Le demon ne tourne PAS en Administrateur : si Skyrim Together tourne en Admin, Windows (UIPI) bloquera la touche G et l'overlay par-dessus le jeu !")
+            print("[HOTKEY WARN] Le demon ne tourne PAS en Administrateur : si Skyrim Together tourne en Admin, Windows (UIPI) bloquera Shift+G / Shift+H par-dessus le jeu !")
     except Exception:
         pass
-    was_down = False
+    was_dice_down = False
+    was_mj_down = False
     last_trigger_ts = 0.0
     while not stop_event.is_set():
         try:
-            hk_name = str(state.cfg.get("dice_hotkey", "G") or "G").strip().upper()
-            vk = HOTKEY_VK_MAP.get(hk_name)
-            if not vk:
-                was_down = False
+            dice_hk_raw = str(state.cfg.get("dice_hotkey", "Shift+G") or "Shift+G").strip()
+            mj_hk_raw = str(state.cfg.get("mj_hotkey", "Shift+H") or "Shift+H").strip()
+            dice_spec = parse_hotkey_spec(dice_hk_raw)
+            mj_spec = parse_hotkey_spec(mj_hk_raw)
+            if not dice_spec and not mj_spec:
+                was_dice_down = False
+                was_mj_down = False
                 time.sleep(0.25)
                 continue
-            need_alt = hk_name.startswith("ALT+")
-            key_down = bool(user32.GetAsyncKeyState(vk) & 0x8000)
-            alt_down = bool(user32.GetAsyncKeyState(0x12) & 0x8000)
-            is_down = (key_down and alt_down) if need_alt else (key_down and not alt_down)
-            if is_down and not was_down and (time.time() - last_trigger_ts > 0.8):
+
+            dice_down = _is_hotkey_pressed(user32, dice_spec) if dice_spec else False
+            mj_down = _is_hotkey_pressed(user32, mj_spec) if mj_spec else False
+
+            now = time.time()
+            if dice_down and not was_dice_down and (now - last_trigger_ts > 0.7):
                 if _is_skyrim_foreground():
-                    last_trigger_ts = time.time()
-                    nearest_npc = ""
-                    try:
-                        chars = fetch_skyrimnet_nearby_characters(state.cfg.get("skyrimnet_url", ""), timeout=1.2)
-                        valid = [
-                            c for c in (chars or [])
-                            if not c.get("isPlayer") and not c.get("isVirtual") and not is_known_human_name(state.cfg, c.get("name"))
-                        ]
-                        if valid:
-                            valid.sort(key=lambda c: float(c.get("distance", 999999) or 999999))
-                            if _api_distance_to_meters(state.cfg, valid[0].get("distance", 0)) <= 15.0:
-                                nearest_npc = str(valid[0].get("name") or "").strip()
-                    except Exception:
-                        pass
+                    last_trigger_ts = now
+                    nearest_npc = _detect_nearest_npc_15m(state.cfg)
                     skill = str(state.cfg.get("dice_hotkey_skill", "Persuasion") or "Persuasion")
                     bonus = int(state.cfg.get("dice_hotkey_bonus", 0) or 0)
-                    print(f"[HOTKEY {hk_name}] Ouverture fenetre d20 en jeu (cible={nearest_npc or 'aucune'})")
+                    print(f"[HOTKEY {dice_hk_raw}] Ouverture fenetre d20 en jeu (cible={nearest_npc or 'aucune'})")
                     spawn_dice_dialog_async(state.cfg, nearest_npc, skill, bonus)
-            was_down = is_down
+
+            elif mj_down and not was_mj_down and (now - last_trigger_ts > 0.7):
+                if _is_skyrim_foreground():
+                    last_trigger_ts = now
+                    nearest_npc = _detect_nearest_npc_15m(state.cfg)
+                    print(f"[HOTKEY {mj_hk_raw}] Ouverture Menu Rapide MJ en jeu (PNJ proche={nearest_npc or 'aucun'})")
+                    spawn_mj_dialog_async(state, nearest_npc)
+
+            was_dice_down = dice_down
+            was_mj_down = mj_down
         except Exception:
             pass
-        time.sleep(0.05)
+        time.sleep(0.04)
 
 
 def main():
@@ -2780,6 +3258,11 @@ if __name__ == "__main__":
         run_dice_overlay_window(sys.argv[2], mute_sfx=("--mute" in sys.argv[3:]))
         sys.exit(0)
     if len(sys.argv) >= 3 and sys.argv[1] == "--dice-dialog":
-        run_dice_dialog_window(sys.argv[2])
+        auto_ms = int(sys.argv[4]) if len(sys.argv) >= 5 and sys.argv[3] == "--auto-close-ms" else 0
+        run_dice_dialog_window(sys.argv[2], auto_close_ms=auto_ms)
+        sys.exit(0)
+    if len(sys.argv) >= 3 and sys.argv[1] == "--mj-dialog":
+        auto_ms = int(sys.argv[4]) if len(sys.argv) >= 5 and sys.argv[3] == "--auto-close-ms" else 0
+        run_mj_dialog_window(sys.argv[2], auto_close_ms=auto_ms)
         sys.exit(0)
     main()
