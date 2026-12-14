@@ -1228,20 +1228,26 @@ def db_watcher_loop(state: CoopState, stop_event: threading.Event):
                                         last_audio_ts = os.path.getmtime(wav_path)
                                         with open(wav_path, "rb") as wf:
                                             wav_b64 = base64.b64encode(wf.read()).decode("ascii")
-                                # Ne pre-fige PAS 'audible' cote emetteur : chaque PC recepteur calcule sa propre distance au PNJ !
-                                send_to_peer_async(
-                                    cfg,
-                                    "/sync-dialogue",
-                                    {
-                                        "speaker": speaker,
-                                        "listener": listener,
-                                        "text": text,
-                                        "source_player": live_local,
-                                        "player_description": cfg.get("player_description", ""),
-                                        "audio_b64": wav_b64,
-                                        "heard_npc": npc_name,
-                                    },
-                                )
+
+                                def _emit_with_tts(_spk=speaker, _lst=listener, _txt=text, _me=live_local, _npc=npc_name, _wb64=wav_b64):
+                                    if not _wb64:
+                                        _wb64 = synthesize_outgoing_wav_b64(cfg, _spk, (_spk == _me), _txt)
+                                    # Ne pre-fige PAS 'audible' cote emetteur : chaque PC recepteur calcule sa propre distance au PNJ !
+                                    send_to_peer_async(
+                                        cfg,
+                                        "/sync-dialogue",
+                                        {
+                                            "speaker": _spk,
+                                            "listener": _lst,
+                                            "text": _txt,
+                                            "source_player": _me,
+                                            "player_description": cfg.get("player_description", ""),
+                                            "audio_b64": _wb64,
+                                            "heard_npc": _npc,
+                                        },
+                                    )
+
+                                threading.Thread(target=_emit_with_tts, daemon=True).start()
 
                     for mid, actor_name, content, always_inj in mem_rows:
                         last_mem_id = mid
@@ -1905,6 +1911,87 @@ def broadcast_my_voice_async(cfg, is_reply: bool = False):
             ok = send_to_peer(cfg, "/sync-voice", payload)
             print(f"[VOIX CUSTOM] Diffusion de ma voix ({payload.get('kind')}) aux amis -> ok={ok}")
     threading.Thread(target=_send, daemon=True).start()
+
+
+def _fetch_audio_id_wav_bytes(sn_url: str, audio_id: str, is_v142: bool = True) -> bytes:
+    if not audio_id:
+        return b""
+    stream_eps = ["/audio?api=stream&id=", "/test?api=audio&id="] if is_v142 else ["/test?api=audio&id=", "/audio?api=stream&id="]
+    for s_ep in stream_eps:
+        try:
+            req3 = urllib.request.Request(f"{sn_url}{s_ep}{audio_id}")
+            with urllib.request.urlopen(req3, timeout=8) as resp3:
+                wav_bytes = resp3.read()
+            if wav_bytes and wav_bytes[:4] == b"RIFF" and len(wav_bytes) <= 3_500_000:
+                return wav_bytes
+        except Exception:
+            continue
+    return b""
+
+
+def synthesize_outgoing_wav_b64(cfg, speaker_name: str, is_local_player: bool, text: str):
+    """Genere les octets WAV (~75 Ko en ~350 ms) directement sur le PC emetteur (ou SkyrimNet :8080 tourne)
+    afin que les amis entendent 100% des dialogues (voix clonee joueur + vraie voix du PNJ) via winsound,
+    meme si PocketTTS/SkyrimNet n'est pas actif chez le recepteur."""
+    spoken = strip_rp_actions_for_tts(text)[:360].strip()
+    if not spoken:
+        return None
+    sn_url = str(cfg.get("skyrimnet_url", "http://127.0.0.1:8080") or "http://127.0.0.1:8080").rstrip("/")
+
+    # 1) Si c'est le joueur local qui parle et qu'il a une voix WAV custom configuree
+    if is_local_player:
+        my_v = cfg.get("my_voice") if isinstance(cfg.get("my_voice"), dict) else {}
+        if my_v.get("kind") == "wav":
+            wpath = str(my_v.get("wav_path", "") or "").strip()
+            if wpath and os.path.isfile(wpath):
+                try:
+                    body = json.dumps({
+                        "voice_type_id": "maleeventoned",
+                        "sample_path": os.path.abspath(wpath),
+                        "test_text": spoken,
+                    }).encode("utf-8")
+                    req = urllib.request.Request(
+                        f"{sn_url}/voice-samples?api=test-tts&format=asset_id",
+                        data=body,
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=8) as resp:
+                        res = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                    wb = _fetch_audio_id_wav_bytes(sn_url, res.get("audio_id", ""), True)
+                    if wb:
+                        return base64.b64encode(wb).decode("ascii")
+                except Exception:
+                    pass
+
+    # 2) Voix exacte du PNJ (actorUUID) ou voix par defaut du joueur via /config?api=test-tts
+    char_uuid = None if is_local_player else resolve_actor_uuid_for_tts(cfg, speaker_name)
+    uuid_variants = [char_uuid] if char_uuid else [None]
+    if char_uuid and not str(char_uuid).lower().startswith("0x"):
+        uuid_variants.append("0x" + str(char_uuid))
+
+    for uv in uuid_variants:
+        payload = {"text": spoken}
+        if uv:
+            payload["actorUUID"] = uv
+            payload["character_uuid"] = uv
+        raw_body = json.dumps(payload).encode("utf-8")
+        for tts_ep, v142_flag in (("/config?api=test-tts", True), ("/test?api=tts", False)):
+            try:
+                req2 = urllib.request.Request(
+                    f"{sn_url}{tts_ep}",
+                    data=raw_body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req2, timeout=8) as resp2:
+                    res = json.loads(resp2.read().decode("utf-8", errors="ignore"))
+                wb = _fetch_audio_id_wav_bytes(sn_url, res.get("audio_id", ""), v142_flag)
+                if wb:
+                    return base64.b64encode(wb).decode("ascii")
+            except Exception:
+                continue
+    return None
 
 
 def _stream_and_play_audio_id(sn_url: str, audio_id: str, is_v142: bool = True):
