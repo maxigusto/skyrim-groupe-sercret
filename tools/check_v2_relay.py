@@ -251,12 +251,12 @@ def main():
             _, st1 = http_json(f"http://127.0.0.1:{PC1_PORT}/status", headers=hdr_coop)
             texts1 = [str(h.get("text", "")) for h in st1.get("recent_history", [])]
             got_pote_msg = any(msg_pote in t for t in texts1)
-            got_pote_roll = any("REUSSITE CRITIQUE" in t and "22/20" in t for t in texts1)
+            got_pote_roll = any("REUSSITE CRITIQUE" in t and "22 vs DD 12" in t for t in texts1)
             if got_pote_msg and got_pote_roll:
                 break
             time.sleep(0.05)
         assert got_pote_msg and got_pote_roll, f"PC 1 n'a pas recu le dialogue/jet d20 de PC 2: {st1.get('recent_history')}"
-        print("[OK 6/8] Sens inverse PC 2 -> Serveur V2 -> PC 1 (Dialogue Faendal + Jet d20 Critique 22/20) recu !")
+        print("[OK 6/8] Sens inverse PC 2 -> Serveur V2 -> PC 1 (Dialogue Faendal + Jet d20 Critique 22 vs DD 12) recu !")
 
         # 7. Verrou anti-collision PNJ
         _, lk1 = http_json(

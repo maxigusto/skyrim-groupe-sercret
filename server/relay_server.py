@@ -221,6 +221,32 @@ class RoomState:
             self.npc_locks[key] = {"owner": owner, "until": now + ttl_sec}
             return True, owner
 
+    def release_npc_lock(self, npc_name: str, owner: str) -> bool:
+        key = (npc_name or "").strip().lower()
+        if not key:
+            return True
+        with self.cond:
+            cur = self.npc_locks.get(key)
+            if cur and cur["owner"] == owner:
+                del self.npc_locks[key]
+                return True
+            return False
+
+
+ALLOWED_PUBLISH_ENDPOINTS = frozenset({
+    "/sync-dialogue",
+    "/sync-memory",
+    "/sync-overlay",
+    "/world-lore",
+    "/jdr-roll",
+    "/jdr-opinion",
+    "/mj-narrate",
+    "/mj-thought",
+    "/mj-whisper",
+    "/sync-voice",
+    "/jdr-sheet-sync",
+})
+
 
 ROOMS_LOCK = threading.Lock()
 ROOMS: dict[str, RoomState] = {}
@@ -365,6 +391,9 @@ class RelayHandler(http.server.BaseHTTPRequestHandler):
                 if not endpoint or not isinstance(payload, dict):
                     self._send_json(400, {"ok": False, "error": "missing endpoint or payload"})
                     return
+                if endpoint not in ALLOWED_PUBLISH_ENDPOINTS:
+                    self._send_json(403, {"ok": False, "error": f"endpoint_not_allowed: {endpoint}"})
+                    return
                 seq = room.publish(sender_id, player_name, endpoint, payload)
                 print(f"[SALON {room_id}] #{seq} {player_name or sender_id} -> {endpoint}")
                 self._send_json(200, {"ok": True, "seq": seq})
@@ -373,7 +402,11 @@ class RelayHandler(http.server.BaseHTTPRequestHandler):
             if action == "lock-npc":
                 npc = str(data.get("npc", "")).strip()
                 owner = str(data.get("player") or data.get("client_id") or "?").strip()
-                ttl = min(10.0, max(1.0, float(data.get("ttl_sec", 4.0) or 4.0)))
+                if bool(data.get("release", False)):
+                    released = room.release_npc_lock(npc, owner)
+                    self._send_json(200, {"ok": True, "released": released})
+                    return
+                ttl = min(30.0, max(1.0, float(data.get("ttl_sec", 12.0) or 12.0)))
                 acquired, holder = room.acquire_npc_lock(npc, owner, ttl_sec=ttl)
                 self._send_json(200, {"ok": True, "acquired": acquired, "holder": holder})
                 return

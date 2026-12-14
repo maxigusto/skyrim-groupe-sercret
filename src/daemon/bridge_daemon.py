@@ -243,6 +243,8 @@ class CoopState:
         self.shared_history = []
         self.jdr_sheets = {cfg["player_name"]: _normalize_jdr_sheet({})}
         self.seen_hashes = set()
+        self.seen_event_ids = []
+        self.seen_event_set = set()
         self._load()
 
     def _load(self):
@@ -253,6 +255,9 @@ class CoopState:
                 self.players.update(data.get("players", {}))
                 self.opinions = data.get("opinions", {})
                 self.shared_history = data.get("shared_history", [])[-30:]
+                raw_ids = [str(x) for x in (data.get("seen_event_ids") or []) if x][-500:]
+                self.seen_event_ids = raw_ids
+                self.seen_event_set = set(raw_ids)
                 raw_sheets = data.get("jdr_sheets") or {}
                 for pname, sh in raw_sheets.items():
                     if isinstance(sh, dict):
@@ -267,9 +272,12 @@ class CoopState:
                 "opinions": self.opinions,
                 "shared_history": self.shared_history[-30:],
                 "jdr_sheets": self.jdr_sheets,
+                "seen_event_ids": self.seen_event_ids[-500:],
             }
-            with open(STATE_PATH, "w", encoding="utf-8") as f:
+            tmp_path = STATE_PATH + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, STATE_PATH)
 
     def get_jdr_sheet(self, player_name: str) -> dict:
         pn = str(player_name or self.cfg.get("player_name", "Aventurier")).strip() or "Aventurier"
@@ -431,12 +439,24 @@ class CoopState:
             }
         self.save()
 
-    def add_dialogue(self, speaker, listener, text, source_player):
+    def add_dialogue(self, speaker, listener, text, source_player, event_id=None):
+        eid = str(event_id or "").strip()
         h = f"{speaker}|{listener}|{text[:80]}"
         with self.lock:
-            if h in self.seen_hashes:
-                return False
-            self.seen_hashes.add(h)
+            if eid:
+                if eid in self.seen_event_set:
+                    return False
+                self.seen_event_set.add(eid)
+                self.seen_event_ids.append(eid)
+                if len(self.seen_event_ids) > 500:
+                    dropped = self.seen_event_ids.pop(0)
+                    self.seen_event_set.discard(dropped)
+            else:
+                if h in self.seen_hashes:
+                    return False
+                self.seen_hashes.add(h)
+                if len(self.seen_hashes) > 400:
+                    self.seen_hashes.clear()
             self.shared_history.append(
                 {
                     "ts": datetime.now().strftime("%H:%M:%S"),
@@ -444,6 +464,7 @@ class CoopState:
                     "listener": listener,
                     "text": text,
                     "source_player": source_player,
+                    "event_id": eid or None,
                 }
             )
             max_h = int(self.cfg.get("max_shared_history", 15))
@@ -688,12 +709,12 @@ def relay_poll_loop(state: CoopState, stop_event: threading.Event):
             RELAY_STATUS["connected"] = True
             RELAY_STATUS["online_members"] = res.get("online_members", [])
             RELAY_STATUS["last_error"] = ""
-            since_seq = max(since_seq, srv_seq)
             for ev in res.get("events") or []:
                 ep = ev.get("endpoint")
                 pl = ev.get("payload")
                 if ep and isinstance(pl, dict):
                     _dispatch_relay_event_locally(cfg, ep, pl)
+            since_seq = max(since_seq, srv_seq)
         except Exception as e:
             RELAY_STATUS["connected"] = False
             RELAY_STATUS["last_error"] = str(e)
@@ -725,8 +746,109 @@ def send_to_peer(cfg, endpoint, payload):
     return ok_any
 
 
+OUTBOX_QUEUE: "queue.Queue[tuple]" = queue.Queue(maxsize=300)
+OUTBOX_PATH = os.path.join(BASE_DIR, "outbox_pending.json")
+OUTBOX_LOCK = threading.Lock()
+OUTBOX_PENDING: list = []
+
+
+def _save_outbox_pending_locked():
+    try:
+        tmp = OUTBOX_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(OUTBOX_PENDING[-100:], f, ensure_ascii=False)
+        os.replace(tmp, OUTBOX_PATH)
+    except Exception:
+        pass
+
+
+def acquire_relay_npc_lock(cfg, npc_name: str, ttl_sec: float = 25.0) -> tuple:
+    """Verrouille un PNJ sur le Salon V2 avant une reaction scriptee par le Bridge. En P2P, renvoie (True, player)."""
+    npc = str(npc_name or "").strip()
+    owner = str(cfg.get("player_name") or RELAY_CLIENT_ID).strip()
+    if not npc or not is_relay_mode(cfg):
+        return (True, owner)
+    base = str(cfg.get("relay_url", "")).strip().rstrip("/")
+    room = urllib.parse.quote(str(cfg.get("relay_room", "")).strip().lower())
+    url = f"{base}/room/{room}/lock-npc"
+    body = json.dumps({"npc": npc, "player": owner, "client_id": RELAY_CLIENT_ID, "ttl_sec": ttl_sec}).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=_relay_headers(cfg), method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=2.5) as r:
+            res = json.loads(r.read().decode("utf-8", errors="ignore"))
+            return (bool(res.get("acquired", True)), str(res.get("holder") or owner))
+    except Exception:
+        return (True, owner)
+
+
+def release_relay_npc_lock(cfg, npc_name: str):
+    npc = str(npc_name or "").strip()
+    if not npc or not is_relay_mode(cfg):
+        return
+    owner = str(cfg.get("player_name") or RELAY_CLIENT_ID).strip()
+    base = str(cfg.get("relay_url", "")).strip().rstrip("/")
+    room = urllib.parse.quote(str(cfg.get("relay_room", "")).strip().lower())
+    url = f"{base}/room/{room}/lock-npc"
+    body = json.dumps({"npc": npc, "player": owner, "client_id": RELAY_CLIENT_ID, "release": True}).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=_relay_headers(cfg), method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=2.0) as r:
+            r.read()
+    except Exception:
+        pass
+
+
 def send_to_peer_async(cfg, endpoint, payload):
-    threading.Thread(target=send_to_peer, args=(cfg, endpoint, payload), daemon=True).start()
+    pl = dict(payload or {})
+    if not pl.get("event_id"):
+        pl["event_id"] = uuid.uuid4().hex
+    eid = pl["event_id"]
+    # Persiste les petits messages critiques (hors gros WAV base64) pour survivre a un crash/redemarrage
+    if endpoint not in ("/sync-voice",) and not pl.get("audio_b64"):
+        with OUTBOX_LOCK:
+            OUTBOX_PENDING.append({"id": eid, "endpoint": endpoint, "payload": pl})
+            _save_outbox_pending_locked()
+    try:
+        OUTBOX_QUEUE.put_nowait((cfg, endpoint, pl, eid))
+    except queue.Full:
+        threading.Thread(target=send_to_peer, args=(cfg, endpoint, pl), daemon=True).start()
+
+
+def outbox_worker_loop(state: CoopState, stop_event: threading.Event):
+    """File reseau unique avec retry backoff (remplace la creation de dizaines de threads jetables)."""
+    if os.path.exists(OUTBOX_PATH):
+        try:
+            with open(OUTBOX_PATH, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            if isinstance(saved, list):
+                for item in saved[-50:]:
+                    if isinstance(item, dict) and item.get("endpoint") and isinstance(item.get("payload"), dict):
+                        try:
+                            OUTBOX_QUEUE.put_nowait((state.cfg, item["endpoint"], item["payload"], item.get("id", "")))
+                        except queue.Full:
+                            break
+        except Exception:
+            pass
+
+    while not stop_event.is_set():
+        try:
+            cfg, endpoint, pl, eid = OUTBOX_QUEUE.get(timeout=0.5)
+        except queue.Empty:
+            continue
+        ok = False
+        for delay in (0.0, 1.5, 4.0):
+            if stop_event.is_set():
+                break
+            if delay > 0:
+                time.sleep(delay)
+            ok = send_to_peer(cfg, endpoint, pl)
+            if ok:
+                break
+        if ok and eid:
+            with OUTBOX_LOCK:
+                OUTBOX_PENDING[:] = [it for it in OUTBOX_PENDING if it.get("id") != eid]
+                _save_outbox_pending_locked()
+        OUTBOX_QUEUE.task_done()
 
 
 def read_live_papyrus_state(cfg):
@@ -2204,7 +2326,7 @@ def make_handler(state: CoopState):
                 speaker = data.get("speaker", "?")
                 listener = data.get("listener", src_p)
                 text = data.get("text", "")
-                added = state.add_dialogue(speaker, listener, text, src_p)
+                added = state.add_dialogue(speaker, listener, text, src_p, event_id=data.get("event_id"))
                 if added:
                     # Proximite evaluee 100% sur CE PC recepteur (supporte 2, 3, 4+ joueurs dans des zones differentes)
                     audible, _npc, _d = compute_audibility(state.cfg, speaker, listener, src_p)
@@ -2301,12 +2423,16 @@ def make_handler(state: CoopState):
 
             if self.path == "/sync-overlay":
                 rel = str(data.get("rel_path", "")).replace("\\", "/").lstrip("/")
-                content = data.get("content", "")
+                content = str(data.get("content", "") or "")
                 h = data.get("sha256") or hashlib.sha256(content.encode("utf-8")).hexdigest()
-                if rel and ".." not in rel:
-                    ov_prompts = os.path.join(state.cfg["skyrimnet_overwrite_dir"], "overlay", "prompts")
+                if rel and ".." not in rel and rel.lower().endswith((".prompt", ".yaml", ".json", ".txt")):
+                    ov_prompts = os.path.normpath(os.path.join(state.cfg["skyrimnet_overwrite_dir"], "overlay", "prompts"))
                     dest = os.path.normpath(os.path.join(ov_prompts, rel))
-                    if dest.startswith(os.path.normpath(ov_prompts)):
+                    try:
+                        in_tree = os.path.commonpath([ov_prompts, dest]) == ov_prompts
+                    except ValueError:
+                        in_tree = False
+                    if in_tree and dest != ov_prompts:
                         os.makedirs(os.path.dirname(dest), exist_ok=True)
                         OVERLAY_HASHES[rel] = h
                         with open(dest, "w", encoding="utf-8") as f:
@@ -2436,10 +2562,17 @@ def make_handler(state: CoopState):
                     f"La tentative de {player}{target_part}{intent_part} {effect}"
                 )
                 trigger_npc = bool(data.get("trigger_npc", True)) and (not is_forwarded)
+                if trigger_npc and target_npc:
+                    acq, holder = acquire_relay_npc_lock(state.cfg, target_npc, ttl_sec=20.0)
+                    if not acq:
+                        print(f"[LOCK PNJ] {target_npc} deja occupe par {holder} : reaction differee")
+                        trigger_npc = False
 
-                state.add_dialogue(f"D20 {skill}", target_npc or "Groupe", f"{player}: {total} vs DD {dc} ({verdict}){intent_part}", player)
+                state.add_dialogue(f"D20 {skill}", target_npc or "Groupe", f"{player}: {total} vs DD {dc} ({verdict}){intent_part}", player, event_id=data.get("event_id"))
                 call_sntb_async(state.cfg, "UpdateSharedHistory", [state.format_history_block()])
                 call_sntb_async(state.cfg, "RollD20Check", [player, target_npc, skill, total, verdict, narration, trigger_npc])
+                if trigger_npc and target_npc:
+                    threading.Timer(8.0, release_relay_npc_lock, args=(state.cfg, target_npc)).start()
 
                 # Animation d20 3D par-dessus Skyrim (click-through, visible simultanement chez tous les joueurs !)
                 if bool(state.cfg.get("show_dice_overlay", True)):
@@ -2560,16 +2693,16 @@ def make_handler(state: CoopState):
                 if not order:
                     self._send_json(400, {"ok": False, "error": "missing order"})
                     return
-                # Protege la cle OpenRouter : plafond d'appels LLM par minute par adresse
-                if _rate_limited(state.cfg, "mj-ai", self.client_address[0], 10):
-                    self._send_json(429, {"ok": False, "error": "trop de requetes /mj-ai (limite par minute atteinte)"})
-                    return
-                # Idempotence : meme request_id (ou defaut derive de l'ordre) => on renvoie le resultat cache
+                # Idempotence AVANT le rate-limit : un rejeu du cache ne doit pas consommer de quota
                 request_id = str(data.get("request_id") or hashlib.sha256(order.encode("utf-8")).hexdigest()[:16])
                 cached = _mj_cache_get(request_id)
                 if cached is not None:
                     print(f"[MJ] requete deja traitee ({request_id}) -> retour du cache (aucun nouvel appel LLM)")
                     self._send_json(200, dict(cached, cached_replay=True))
+                    return
+                # Protege la cle OpenRouter : plafond d'appels LLM par minute par adresse
+                if _rate_limited(state.cfg, "mj-ai", self.client_address[0], 10):
+                    self._send_json(429, {"ok": False, "error": "trop de requetes /mj-ai (limite par minute atteinte)"})
                     return
                 if notify_hud:
                     call_sntb_async(state.cfg, "ShowHudNotification", ["[MJ IA] Orchestration de la scène en cours..."])
@@ -3778,7 +3911,10 @@ def main():
     stop_event = threading.Event()
 
     listen_host = str(cfg.get("listen_host", "127.0.0.1") or "127.0.0.1")
-    if listen_host in ("0.0.0.0", "::") and not _auth_token(cfg):
+    if is_relay_mode(cfg) and listen_host in ("0.0.0.0", "::") and not _auth_token(cfg):
+        listen_host = "127.0.0.1"
+        print("[SECURITE] Mode Salon V2 actif sans auth_token : ecoute restreinte a 127.0.0.1 (port ferme au reseau)")
+    elif listen_host in ("0.0.0.0", "::") and not _auth_token(cfg):
         print("[SECURITE] Ecoute sur toutes les interfaces SANS auth_token : le port 8765 est ouvert a tous")
         print("          -> definis 'auth_token' dans config.json (identique sur tous les PC) ou 'listen_host' = 127.0.0.1")
     # Lie le socket HTTP local AVANT de lancer les threads relais/watchers pour eviter toute course au demarrage
@@ -3787,6 +3923,8 @@ def main():
         make_handler(state),
     )
 
+    t_outbox = threading.Thread(target=outbox_worker_loop, args=(state, stop_event), daemon=True)
+    t_outbox.start()
     t = threading.Thread(target=db_watcher_loop, args=(state, stop_event), daemon=True)
     t.start()
     t2 = threading.Thread(target=overlay_watcher_loop, args=(state, stop_event), daemon=True)
