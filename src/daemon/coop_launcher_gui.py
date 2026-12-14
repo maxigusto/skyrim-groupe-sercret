@@ -1277,8 +1277,21 @@ class CoopLauncherApp:
 
         dr2 = tk.Frame(dice_card, bg=CARD)
         dr2.pack(fill="x")
+        f_ddc = self._labeled_field(dr2, "DIFFICULTÉ (DD)", padx=(0, 8))
+        init_dc = str(self.cfg.get("dice_hotkey_dc", "Normal (12)") or "Normal (12)")
+        dc_choices = ["Facile (8)", "Normal (12)", "Difficile (15)", "Héroïque (18)", "Auto (MJ IA)"]
+        if init_dc not in dc_choices:
+            init_dc = "Normal (12)"
+        self.var_dice_dc = tk.StringVar(value=init_dc)
+        dc_cmb = ttk.Combobox(
+            f_ddc, textvariable=self.var_dice_dc, width=12, state="readonly",
+            values=dc_choices,
+        )
+        dc_cmb.pack(anchor="w")
+        dc_cmb.bind("<<ComboboxSelected>>", lambda _e: self._save_dice_prefs_quick())
+
         f_dint = self._labeled_field(dr2, "INTENTION RP (OPTIONNEL)", padx=(0, 8), expand=True, fill="x")
-        self.ent_dice_intent = self._make_entry(f_dint, width=12)
+        self.ent_dice_intent = self._make_entry(f_dint, width=10)
         self.ent_dice_intent.pack(fill="x")
         btn_d = tk.Frame(dr2, bg=CARD)
         btn_d.pack(side="left", anchor="s")
@@ -1815,6 +1828,8 @@ class CoopLauncherApp:
             self.cfg["mj_hotkey"] = self.var_mj_hotkey.get()
         if hasattr(self, "var_skill"):
             self.cfg["dice_hotkey_skill"] = self.var_skill.get()
+        if hasattr(self, "var_dice_dc"):
+            self.cfg["dice_hotkey_dc"] = self.var_dice_dc.get()
         try:
             self.cfg["dice_hotkey_bonus"] = int(self.ent_dice_bonus.get().strip().replace("+", "") or "0")
         except Exception:
@@ -1938,6 +1953,8 @@ class CoopLauncherApp:
             self.cfg["mj_hotkey"] = self.var_mj_hotkey.get()
         if hasattr(self, "var_skill"):
             self.cfg["dice_hotkey_skill"] = self.var_skill.get()
+        if hasattr(self, "var_dice_dc"):
+            self.cfg["dice_hotkey_dc"] = self.var_dice_dc.get()
         dev_id, clean_nm = self._selected_mic_id_and_name()
         self.cfg["mic_device_id"] = dev_id
         self.cfg["mic_device_name"] = clean_nm if dev_id >= 0 else ""
@@ -2147,6 +2164,10 @@ class CoopLauncherApp:
         skill = self.var_skill.get()
         npc = self.ent_dice_npc.get().strip()
         intent = self.ent_dice_intent.get().strip()
+        dc_choice = self.var_dice_dc.get() if hasattr(self, "var_dice_dc") else "Normal (12)"
+        dc_mode = "auto" if "auto" in dc_choice.lower() else "manual"
+        m_dc = re.search(r"(\d+)", dc_choice)
+        dc_num = int(m_dc.group(1)) if m_dc else 12
         try:
             bonus = int(self.ent_dice_bonus.get().strip().replace("+", "") or "0")
         except ValueError:
@@ -2156,16 +2177,24 @@ class CoopLauncherApp:
                 "target_npc": npc,
                 "skill": skill,
                 "bonus": bonus,
+                "dc": dc_num,
+                "dc_mode": dc_mode,
                 "intent": intent,
                 "trigger_npc": bool(self.var_dice_react.get()),
-            })
+            }, timeout=10.0)
             self.ent_dice_intent.delete(0, "end")
             v = res.get("verdict", "")
             tot = res.get("total", "?")
             raw = res.get("raw_roll", "?")
+            used_dc = res.get("dc", dc_num)
+            dc_rsn = str(res.get("dc_reason", "") or "").strip()
+            dc_tag = f"DD {used_dc}" + (f" ({dc_rsn})" if dc_rsn else (" [IA]" if res.get("dc_auto") else ""))
             col = GREEN if "REUSSITE" in v else RED
-            self.lbl_dice_res.configure(text=f"🎲 {skill} : d20={raw} ({'+'+str(bonus) if bonus>=0 else bonus}) → {tot}/20 — {v}", fg=col)
-            self._log(f"[D20 {skill}] {tot}/20 ({v}) sur {npc or 'Groupe'}")
+            self.lbl_dice_res.configure(
+                text=f"🎲 {skill} : d20={raw} ({'+'+str(bonus) if bonus>=0 else bonus}) → {tot} vs {dc_tag} — {v}",
+                fg=col,
+            )
+            self._log(f"[D20 {skill}] {tot} vs {dc_tag} ({v}) sur {npc or 'Groupe'}")
         except Exception as e:
             messagebox.showerror("Passerelle hors ligne", f"Démarre d'abord la passerelle.\n({e})")
 

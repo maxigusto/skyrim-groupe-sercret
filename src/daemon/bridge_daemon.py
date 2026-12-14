@@ -997,6 +997,91 @@ Regles :
 - Ne mets dans npc_bios / quest_scenario que ce qui est pertinent pour l'ordre demande (laisse [] ou \"\" si inutile).
 - Ecris tout en francais naturel et immersif, adapte a l'univers de Skyrim."""
 
+DICE_DC_CHOICES = ["Facile (8)", "Normal (12)", "Difficile (15)", "Héroïque (18)", "Auto (MJ IA)"]
+
+DC_EVAL_SYSTEM_PROMPT = (
+    "Tu es l'arbitre JDR (Maitre du Jeu) d'une partie coop dans Skyrim. "
+    "Evalue le Degre de Difficulte (DD / DC sur un d20) de l'action tentee par le joueur.\n"
+    "Echelle JDR stricte :\n"
+    "- 6 a 8 (Facile) : faveur anodine, biere ou repas gratuit chez un tavernier sympa, info banale, compliment.\n"
+    "- 10 a 12 (Normal) : negociation standard, mensonge credible, petite remise marchande.\n"
+    "- 14 a 16 (Difficile) : grosse remise, aveu compromettant, intimider un guerrier ou un garde, acces prive.\n"
+    "- 17 a 19 (Heroique) : soudoyer un garde sur un crime, exiger un objet precieux/couteux gratuitement, trahir un serment.\n"
+    "- 20 (Quasi impossible) : demande absurde ou totalement contraire a la nature du PNJ.\n"
+    "Reponds UNIQUEMENT en JSON valide : {\"dc\": <entier 5..20>, \"reason\": \"<justification RP tres courte 2 a 5 mots>\"}"
+)
+
+
+def parse_dice_dc_choice(choice: str) -> tuple:
+    """Retourne (dc_mode, dc_val) depuis un libelle ('Normal (12)' -> ('manual', 12), 'Auto (MJ IA)' -> ('auto', 12))."""
+    s = str(choice or "").strip()
+    if "auto" in s.lower():
+        return ("auto", 12)
+    m = re.search(r"(\d+)", s)
+    if m:
+        return ("manual", max(2, min(25, int(m.group(1)))))
+    return ("manual", 12)
+
+
+def evaluate_jdr_roll_dc_ai(state: CoopState, player: str, target_npc: str, skill: str, intent: str) -> tuple:
+    """Demande au LLM OpenRouter un DD (5..20) adapte a l'intention RP et au PNJ. Repli instantane sur 12 si indisponible."""
+    clean_intent = str(intent or "").strip()
+    if not clean_intent:
+        return (12, "")
+    cfg = state.cfg
+    api_key = read_openrouter_key_local(cfg)
+    if not api_key:
+        return (12, "")
+    with state.lock:
+        recent = [
+            f"{d.get('speaker')} -> {d.get('listener')}: {d.get('text')}"
+            for d in state.shared_history[-4:]
+        ]
+    model = cfg.get("mj_model") or "deepseek/deepseek-v3.2"
+    user_msg = (
+        f"Joueur : {player}\n"
+        f"Competence : {skill}\n"
+        f"PNJ cible : {target_npc or 'Interlocuteur proche'}\n"
+        f"Intention tentee : {clean_intent}\n"
+    )
+    if recent:
+        user_msg += "Contexte recent :\n" + "\n".join(recent)
+    body = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": DC_EVAL_SYSTEM_PROMPT},
+            {"role": "user", "content": user_msg},
+        ],
+        "temperature": 0.2,
+        "max_tokens": 90,
+        "response_format": {"type": "json_object"},
+    }
+    req = urllib.request.Request(
+        "https://openrouter.ai/api/v1/chat/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://skyrimnet-together-bridge.local",
+            "X-Title": "SkyrimNet Together JDR DC",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            raw = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        content = raw["choices"][0]["message"]["content"].strip()
+        if content.startswith("```"):
+            content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content, flags=re.DOTALL).strip()
+        obj = json.loads(content)
+        dc_val = max(5, min(20, int(obj.get("dc", 12))))
+        reason = str(obj.get("reason", "") or "").strip()[:42]
+        print(f"[D20 IA DD] '{clean_intent}' sur {target_npc or 'PNJ'} -> DD {dc_val} ({reason})")
+        return (dc_val, reason)
+    except Exception as e:
+        print(f"[D20 IA DD WARN] Repli DD 12 ({e})")
+        return (12, "")
+
 
 def run_mj_ai_order(state: CoopState, order_text: str, no_spoiler: bool = True, speak_narrator: bool = True):
     cfg = state.cfg
@@ -1940,6 +2025,28 @@ def make_handler(state: CoopState):
                 skill = str(data.get("skill", "Persuasion")).strip()
                 bonus = int(data.get("bonus", 0) or 0)
                 intent = str(data.get("intent", "")).strip()
+                is_forwarded = bool(data.get("_forwarded", False))
+
+                dc_mode = str(data.get("dc_mode", "manual") or "manual").strip().lower()
+                if "dc_choice" in data and "dc" not in data and dc_mode != "auto":
+                    dc_mode, parsed_dc = parse_dice_dc_choice(data.get("dc_choice"))
+                else:
+                    try:
+                        parsed_dc = max(2, min(25, int(data.get("dc") or 12)))
+                    except (TypeError, ValueError):
+                        parsed_dc = 12
+
+                dc_reason = str(data.get("dc_reason", "") or "").strip()
+                dc_auto = bool(data.get("dc_auto", False))
+                if not is_forwarded and dc_mode == "auto" and intent:
+                    if not _rate_limited(state.cfg, "jdr-dc", self.client_address[0], 20):
+                        dc, dc_reason = evaluate_jdr_roll_dc_ai(state, player, target_npc, skill, intent)
+                        dc_auto = True
+                    else:
+                        dc = parsed_dc
+                else:
+                    dc = parsed_dc
+
                 raw_roll = int(data.get("raw_roll") or random.randint(1, 20))
                 total = raw_roll + bonus
 
@@ -1949,7 +2056,7 @@ def make_handler(state: CoopState):
                 elif raw_roll == 1:
                     verdict = "ECHEC CRITIQUE"
                     effect = "echoue de facon catastrophique et maladroite : la cible est vexee, mefiante ou furieuse."
-                elif total >= 12:
+                elif total >= dc:
                     verdict = "REUSSITE"
                     effect = "reussit : la cible hesite puis se laisse convaincre."
                 else:
@@ -1958,14 +2065,14 @@ def make_handler(state: CoopState):
 
                 intent_part = f" ({intent})" if intent else ""
                 target_part = f" envers {target_npc}" if target_npc else ""
+                dc_lbl = f"DD {dc}" + (f" - {dc_reason}" if dc_reason else "")
                 narration = (
-                    f"[JET DE DES JDR : {raw_roll}{'+' + str(bonus) if bonus > 0 else (str(bonus) if bonus < 0 else '')}={total}/20 — {verdict} en {skill}] "
+                    f"[JET DE DES JDR : {raw_roll}{'+' + str(bonus) if bonus > 0 else (str(bonus) if bonus < 0 else '')}={total} vs {dc_lbl} — {verdict} en {skill}] "
                     f"La tentative de {player}{target_part}{intent_part} {effect}"
                 )
-                is_forwarded = bool(data.get("_forwarded", False))
                 trigger_npc = bool(data.get("trigger_npc", True)) and (not is_forwarded)
 
-                state.add_dialogue(f"D20 {skill}", target_npc or "Groupe", f"{player}: {total}/20 ({verdict}){intent_part}", player)
+                state.add_dialogue(f"D20 {skill}", target_npc or "Groupe", f"{player}: {total} vs DD {dc} ({verdict}){intent_part}", player)
                 call_sntb_async(state.cfg, "UpdateSharedHistory", [state.format_history_block()])
                 call_sntb_async(state.cfg, "RollD20Check", [player, target_npc, skill, total, verdict, narration, trigger_npc])
 
@@ -1980,6 +2087,9 @@ def make_handler(state: CoopState):
                             "raw_roll": raw_roll,
                             "bonus": bonus,
                             "total": total,
+                            "dc": dc,
+                            "dc_reason": dc_reason,
+                            "dc_auto": dc_auto,
                             "verdict": verdict,
                             "intent": intent,
                         },
@@ -1993,12 +2103,26 @@ def make_handler(state: CoopState):
                         "bonus": bonus,
                         "intent": intent,
                         "raw_roll": raw_roll,
+                        "dc": dc,
+                        "dc_reason": dc_reason,
+                        "dc_auto": dc_auto,
+                        "dc_mode": "manual",
                         "trigger_npc": False,
                         "_forwarded": True,
                     }
                     send_to_peer_async(state.cfg, "/jdr-roll", fwd)
 
-                self._send_json(200, {"ok": True, "raw_roll": raw_roll, "bonus": bonus, "total": total, "verdict": verdict, "narration": narration})
+                self._send_json(200, {
+                    "ok": True,
+                    "raw_roll": raw_roll,
+                    "bonus": bonus,
+                    "total": total,
+                    "dc": dc,
+                    "dc_reason": dc_reason,
+                    "dc_auto": dc_auto,
+                    "verdict": verdict,
+                    "narration": narration,
+                })
                 return
 
             if self.path == "/mj-narrate":
@@ -2245,6 +2369,9 @@ def run_dice_overlay_window(b64_payload: str, mute_sfx: bool = False):
     raw_roll = int(info.get("raw_roll", 10))
     bonus = int(info.get("bonus", 0))
     total = int(info.get("total", raw_roll + bonus))
+    dc = int(info.get("dc", 12) or 12)
+    dc_reason = str(info.get("dc_reason", "") or "").strip()
+    dc_auto = bool(info.get("dc_auto", False))
     verdict = str(info.get("verdict", "REUSSITE"))
 
     # Palette selon le resultat final
@@ -2449,17 +2576,21 @@ def run_dice_overlay_window(b64_payload: str, mute_sfx: bool = False):
         cv.create_rectangle(bx0 + 4, by0 + 4, bx1 - 4, by1 - 4, fill="", outline="#1e293b", width=1)
 
         target_lbl = f"  →  {target_npc}" if target_npc else ""
-        hdr_txt = f"🎲  {player.upper()}  •  {skill.upper()}{target_lbl}"
-        cv.create_text(W // 2, by0 + 24, text=hdr_txt, fill="#cbd5e1", font=("Segoe UI", 10, "bold"))
+        dc_badge = f"  •  DD {dc}{' (IA)' if dc_auto else ''}"
+        hdr_txt = f"🎲  {player.upper()}  •  {skill.upper()}{target_lbl}{dc_badge}"
+        hdr_sz = 9 if len(hdr_txt) > 44 else 10
+        cv.create_text(W // 2, by0 + 24, text=hdr_txt, fill="#cbd5e1", font=("Segoe UI", hdr_sz, "bold"))
 
         if rolling:
-            sub_txt = "Le dé roule..."
+            sub_txt = f"Objectif : DD {dc} ({dc_reason})" if dc_reason else f"Le dé roule...  (Objectif : DD {dc})"
             sub_col = "#93c5fd"
         else:
-            b_str = f" + {bonus}" if bonus > 0 else (f" - {abs(bonus)}" if bonus < 0 else "")
-            sub_txt = f"d20 ({raw_roll}){b_str}  =  {total}   •   {verdict}"
+            b_str = f"+{bonus}" if bonus > 0 else (f"-{abs(bonus)}" if bonus < 0 else "")
+            roll_expr = f"d20({raw_roll}){b_str} = {total}" if b_str else f"d20 = {total}"
+            sub_txt = f"{roll_expr}  vs  DD {dc}   •   {verdict}"
             sub_col = accent_hex
-        cv.create_text(W // 2, by0 + 58, text=sub_txt, fill=sub_col, font=("Segoe UI", 13, "bold"))
+        sub_sz = 11 if len(sub_txt) > 36 else 12
+        cv.create_text(W // 2, by0 + 58, text=sub_txt, fill=sub_col, font=("Segoe UI", sub_sz, "bold"))
 
         root.after(16, render_frame)
 
@@ -2620,6 +2751,7 @@ def spawn_dice_dialog_async(cfg: dict, nearest_npc: str, default_skill: str, def
             "target_npc": nearest_npc,
             "skill": default_skill,
             "bonus": default_bonus,
+            "dc_choice": str(cfg.get("dice_hotkey_dc", "Normal (12)") or "Normal (12)"),
         }
         b64 = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
         py_exe = sys.executable
@@ -2717,6 +2849,9 @@ def run_dice_dialog_window(b64_payload: str, auto_close_ms: int = 0):
     default_npc = str(info.get("target_npc", "") or "Gerdur")
     default_skill = str(info.get("skill", "") or "Persuasion")
     default_bonus = str(info.get("bonus", 0))
+    default_dc_choice = str(info.get("dc_choice", "") or "Normal (12)")
+    if default_dc_choice not in DICE_DC_CHOICES:
+        default_dc_choice = "Normal (12)"
 
     BG_D = "#0f172a"
     CARD_D = "#162033"
@@ -2742,7 +2877,7 @@ def run_dice_dialog_window(b64_payload: str, auto_close_ms: int = 0):
     except Exception:
         pass
 
-    W, H = 520, 270
+    W, H = 610, 275
     sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
     root.geometry(f"{W}x{H}+{(sw - W)//2}+{(sh - H)//2 - 40}")
 
@@ -2773,18 +2908,26 @@ def run_dice_dialog_window(b64_payload: str, auto_close_ms: int = 0):
     c_sk = _mk_col(r1, "COMPÉTENCE")
     var_sk = tk.StringVar(value=default_skill)
     cmb_sk = ttk.Combobox(
-        c_sk, textvariable=var_sk, width=13, state="readonly",
+        c_sk, textvariable=var_sk, width=12, state="readonly",
         values=["Persuasion", "Intimidation", "Mensonge", "Charme", "Perception", "Discrétion"],
     )
     cmb_sk.pack(anchor="w")
 
+    c_dc = _mk_col(r1, "DIFFICULTÉ (DD)")
+    var_dc = tk.StringVar(value=default_dc_choice)
+    cmb_dc = ttk.Combobox(
+        c_dc, textvariable=var_dc, width=13, state="readonly",
+        values=DICE_DC_CHOICES,
+    )
+    cmb_dc.pack(anchor="w")
+
     c_npc = _mk_col(r1, "PNJ CIBLE", expand=True)
-    ent_npc = _mk_entry(c_npc, 16)
+    ent_npc = _mk_entry(c_npc, 13)
     ent_npc.insert(0, default_npc)
     ent_npc.pack(fill="x")
 
     c_bon = _mk_col(r1, "BONUS", padx=(0, 0))
-    ent_bon = _mk_entry(c_bon, 5)
+    ent_bon = _mk_entry(c_bon, 4)
     ent_bon.insert(0, default_bonus)
     ent_bon.pack(anchor="w")
 
@@ -2830,6 +2973,7 @@ def run_dice_dialog_window(b64_payload: str, auto_close_ms: int = 0):
             pass
         _restore_skyrim_focus()
 
+        dc_mode, dc_val = parse_dice_dc_choice(var_dc.get())
         headers = {"Content-Type": "application/json"}
         if token:
             headers["X-Coop-Token"] = token
@@ -2837,12 +2981,14 @@ def run_dice_dialog_window(b64_payload: str, auto_close_ms: int = 0):
             "target_npc": npc_val,
             "skill": sk_val,
             "bonus": bon_val,
+            "dc": dc_val,
+            "dc_mode": dc_mode,
             "intent": int_val,
             "trigger_npc": react_val,
         }).encode("utf-8")
         req = urllib.request.Request(f"http://127.0.0.1:{port}/jdr-roll", data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=5) as r:
+            with urllib.request.urlopen(req, timeout=10) as r:
                 r.read()
         except Exception:
             pass

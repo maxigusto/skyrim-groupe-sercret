@@ -19,6 +19,7 @@
   "play_remote_audio": true,
   "show_dice_overlay": true,
   "dice_hotkey": "Shift+G",
+  "dice_hotkey_dc": "Normal (12)",
   "mj_hotkey": "Shift+H",
   "hear_distance_m": 20.0,
   "skyrimnet_distance_divisor": 70,
