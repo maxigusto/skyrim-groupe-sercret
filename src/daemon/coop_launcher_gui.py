@@ -137,6 +137,7 @@ def http_post_json(url, payload, timeout=3.0):
 
 
 def auto_detect_mo2_overwrite_base(current_base_dir: str) -> str:
+    import glob as _glob
     candidates = [
         os.path.normpath(os.path.join(current_base_dir, "..", "..", "..", "..", "overwrite")),
     ]
@@ -147,7 +148,13 @@ def auto_detect_mo2_overwrite_base(current_base_dir: str) -> str:
         if os.path.isdir(mod_org_root):
             try:
                 for sub in os.listdir(mod_org_root):
-                    candidates.append(os.path.join(mod_org_root, sub, "overwrite"))
+                    inst_dir = os.path.join(mod_org_root, sub)
+                    candidates.append(os.path.join(inst_dir, "overwrite"))
+                    mods_dir = os.path.join(inst_dir, "mods")
+                    if os.path.isdir(mods_dir):
+                        for msub in os.listdir(mods_dir):
+                            if "skyrimnet" in msub.lower() and "bridge" not in msub.lower():
+                                candidates.append(os.path.join(mods_dir, msub))
             except Exception:
                 pass
     for drv in ("C:\\", "D:\\", "E:\\", "F:\\"):
@@ -159,18 +166,23 @@ def auto_detect_mo2_overwrite_base(current_base_dir: str) -> str:
             "Games\\ModOrganizer2\\overwrite",
             "Skyrim\\MO2\\overwrite",
             "skyrim\\overwrite",
+            "skyrim\\Data",
         ):
             candidates.append(os.path.join(drv, folder))
     for cand in candidates:
-        if os.path.isdir(os.path.join(cand, "SKSE", "Plugins", "SkyrimNet")):
+        if _glob.glob(os.path.join(cand, "SKSE", "Plugins", "SkyrimNet", "data", "SkyrimNet-*.db")):
             return os.path.normpath(cand)
     for cand in candidates:
-        if os.path.isdir(cand):
+        if os.path.isdir(os.path.join(cand, "SKSE", "Plugins", "SkyrimNet", "config")):
+            return os.path.normpath(cand)
+    for cand in candidates:
+        if os.path.isdir(os.path.join(cand, "SKSE", "Plugins", "SkyrimNet")):
             return os.path.normpath(cand)
     return ""
 
 
 def load_config():
+    import glob as _glob
     default = {
         "role": "host",
         "sync_mode": "option_a",
@@ -203,15 +215,18 @@ def load_config():
         except Exception:
             pass
     sn_ov = str(default.get("skyrimnet_overwrite_dir", "") or "").strip()
-    if not sn_ov or not os.path.isdir(sn_ov):
+    has_db = bool(sn_ov and _glob.glob(os.path.join(sn_ov, "data", "SkyrimNet-*.db")))
+    if not has_db:
         ov_base = auto_detect_mo2_overwrite_base(BASE_DIR)
         if ov_base:
-            default["skyrimnet_overwrite_dir"] = os.path.join(ov_base, "SKSE", "Plugins", "SkyrimNet")
-            default["storage_util_dir"] = os.path.join(ov_base, "SKSE", "Plugins", "StorageUtilData")
-            try:
-                save_config(default)
-            except Exception:
-                pass
+            cand_sn = os.path.normpath(os.path.join(ov_base, "SKSE", "Plugins", "SkyrimNet"))
+            if _glob.glob(os.path.join(cand_sn, "data", "SkyrimNet-*.db")) or not sn_ov or not os.path.isdir(sn_ov):
+                default["skyrimnet_overwrite_dir"] = cand_sn
+                default["storage_util_dir"] = os.path.normpath(os.path.join(ov_base, "SKSE", "Plugins", "StorageUtilData"))
+                try:
+                    save_config(default)
+                except Exception:
+                    pass
     return default
 
 

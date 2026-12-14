@@ -58,7 +58,7 @@ def _build_self_daemon_cmd(*extra_args) -> list:
 
 
 def auto_detect_mo2_overwrite_base(current_base_dir: str) -> str:
-    """Detecte automatiquement le dossier 'overwrite' de Mod Organizer 2 (instance AppData ou portable)."""
+    """Detecte automatiquement le VRAI dossier 'overwrite' de Mod Organizer 2 (priorite absolue a celui contenant SkyrimNet-*.db)."""
     candidates = [
         os.path.normpath(os.path.join(current_base_dir, "..", "..", "..", "..", "overwrite")),
     ]
@@ -69,7 +69,13 @@ def auto_detect_mo2_overwrite_base(current_base_dir: str) -> str:
         if os.path.isdir(mod_org_root):
             try:
                 for sub in os.listdir(mod_org_root):
-                    candidates.append(os.path.join(mod_org_root, sub, "overwrite"))
+                    inst_dir = os.path.join(mod_org_root, sub)
+                    candidates.append(os.path.join(inst_dir, "overwrite"))
+                    mods_dir = os.path.join(inst_dir, "mods")
+                    if os.path.isdir(mods_dir):
+                        for msub in os.listdir(mods_dir):
+                            if "skyrimnet" in msub.lower() and "bridge" not in msub.lower():
+                                candidates.append(os.path.join(mods_dir, msub))
             except Exception:
                 pass
     for drv in ("C:\\", "D:\\", "E:\\", "F:\\"):
@@ -81,32 +87,45 @@ def auto_detect_mo2_overwrite_base(current_base_dir: str) -> str:
             "Games\\ModOrganizer2\\overwrite",
             "Skyrim\\MO2\\overwrite",
             "skyrim\\overwrite",
+            "skyrim\\Data",
         ):
             candidates.append(os.path.join(drv, folder))
+    # Priorite 1 : contient une vraie base SQLite SkyrimNet-*.db ! (evite un faux C:\ModOrganizer2 cree par /sync-overlay)
     for cand in candidates:
-        if os.path.isdir(os.path.join(cand, "SKSE", "Plugins", "SkyrimNet")):
+        if glob.glob(os.path.join(cand, "SKSE", "Plugins", "SkyrimNet", "data", "SkyrimNet-*.db")):
+            return os.path.normpath(cand)
+    # Priorite 2 : contient une vraie config SkyrimNet
+    for cand in candidates:
+        if os.path.isdir(os.path.join(cand, "SKSE", "Plugins", "SkyrimNet", "config")):
             return os.path.normpath(cand)
     for cand in candidates:
-        if os.path.isdir(cand):
+        if os.path.isdir(os.path.join(cand, "SKSE", "Plugins", "SkyrimNet")):
             return os.path.normpath(cand)
     return ""
 
 
+def _has_skyrimnet_db(sn_ov_dir: str) -> bool:
+    if not sn_ov_dir or not os.path.isdir(sn_ov_dir):
+        return False
+    return bool(glob.glob(os.path.join(sn_ov_dir, "data", "SkyrimNet-*.db")))
+
+
 def _ensure_valid_mo2_paths(cfg: dict) -> bool:
-    """Remplit automatiquement skyrimnet_overwrite_dir / storage_util_dir si vides ou inexistants."""
+    """Remplit ou corrige automatiquement skyrimnet_overwrite_dir si vide, inexistant, ou pointe sur un faux dossier sans DB."""
     changed = False
     sn_ov = str(cfg.get("skyrimnet_overwrite_dir", "") or "").strip()
     su_ov = str(cfg.get("storage_util_dir", "") or "").strip()
-    if not sn_ov or not os.path.isdir(sn_ov):
+    if not _has_skyrimnet_db(sn_ov):
         ov_base = auto_detect_mo2_overwrite_base(BASE_DIR)
         if ov_base:
-            new_sn = os.path.join(ov_base, "SKSE", "Plugins", "SkyrimNet")
-            new_su = os.path.join(ov_base, "SKSE", "Plugins", "StorageUtilData")
-            cfg["skyrimnet_overwrite_dir"] = new_sn
-            if not su_ov or not os.path.isdir(su_ov):
-                cfg["storage_util_dir"] = new_su
-            changed = True
-            print(f"[AUTO-MO2] Dossier overwrite detecte automatiquement : {ov_base}")
+            new_sn = os.path.normpath(os.path.join(ov_base, "SKSE", "Plugins", "SkyrimNet"))
+            if os.path.normpath(sn_ov or "") != new_sn and (_has_skyrimnet_db(new_sn) or not sn_ov or not os.path.isdir(sn_ov)):
+                new_su = os.path.normpath(os.path.join(ov_base, "SKSE", "Plugins", "StorageUtilData"))
+                cfg["skyrimnet_overwrite_dir"] = new_sn
+                if not su_ov or not os.path.isdir(su_ov) or "C:\\ModOrganizer2" in su_ov:
+                    cfg["storage_util_dir"] = new_su
+                changed = True
+                print(f"[AUTO-MO2] Vrai dossier SkyrimNet detecte automatiquement : {new_sn}")
     return changed
 
 
@@ -997,8 +1016,13 @@ def effective_player_name(cfg) -> str:
 
 def find_latest_db(cfg):
     sn_ov = str(cfg.get("skyrimnet_overwrite_dir", "") or "").strip()
-    if not sn_ov or not os.path.isdir(sn_ov):
-        _ensure_valid_mo2_paths(cfg)
+    if not _has_skyrimnet_db(sn_ov):
+        if _ensure_valid_mo2_paths(cfg):
+            try:
+                with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+                    json.dump(cfg, f, ensure_ascii=False, indent=2)
+            except Exception:
+                pass
         sn_ov = str(cfg.get("skyrimnet_overwrite_dir", "") or "").strip()
     if not sn_ov:
         return None
