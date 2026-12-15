@@ -58,7 +58,7 @@ def _build_self_daemon_cmd(*extra_args) -> list:
 
 
 def auto_detect_mo2_overwrite_base(current_base_dir: str) -> str:
-    """Detecte automatiquement le VRAI dossier 'overwrite' de Mod Organizer 2 (priorite absolue a celui contenant SkyrimNet-*.db)."""
+    """Detecte automatiquement le VRAI dossier 'overwrite' de Mod Organizer 2 (ModOrganizer.ini + AppData + disques)."""
     candidates = [
         os.path.normpath(os.path.join(current_base_dir, "..", "..", "..", "..", "overwrite")),
     ]
@@ -70,6 +70,23 @@ def auto_detect_mo2_overwrite_base(current_base_dir: str) -> str:
             try:
                 for sub in os.listdir(mod_org_root):
                     inst_dir = os.path.join(mod_org_root, sub)
+                    ini_fp = os.path.join(inst_dir, "ModOrganizer.ini")
+                    if os.path.isfile(ini_fp):
+                        try:
+                            with open(ini_fp, "r", encoding="utf-8", errors="ignore") as inf:
+                                for line in inf:
+                                    ls = line.strip()
+                                    if ls.startswith(("overwrite_directory=", "base_directory=")):
+                                        val = ls.split("=", 1)[1].strip()
+                                        if val.startswith("@ByteArray(") and val.endswith(")"):
+                                            val = val[11:-1].replace("\\\\", "\\")
+                                        val = os.path.normpath(val)
+                                        if ls.startswith("overwrite_directory="):
+                                            candidates.insert(0, val)
+                                        else:
+                                            candidates.insert(0, os.path.join(val, "overwrite"))
+                        except Exception:
+                            pass
                     candidates.append(os.path.join(inst_dir, "overwrite"))
                     mods_dir = os.path.join(inst_dir, "mods")
                     if os.path.isdir(mods_dir):
@@ -810,7 +827,8 @@ def relay_poll_loop(state: CoopState, stop_event: threading.Event):
                 for lore in cu.get("world_lore") or []:
                     _dispatch_relay_event_locally(cfg, "/world-lore", {"content": lore})
                 caught_up = True
-                broadcast_my_voice_async(cfg)
+                if bool(cfg.get("send_network_audio", False)):
+                    broadcast_my_voice_async(cfg)
                 seed_local_overlays_to_relay_async(cfg, existing_ov_rels)
                 try:
                     me_p = str(cfg.get("player_name", "") or "").strip()
@@ -1102,6 +1120,10 @@ RELAYABLE_DIALOGUE_EVENT_TYPES = {
 def is_relayable_dialogue_event(etype: str, d: dict) -> bool:
     if not isinstance(d, dict) or "dialogue" not in d:
         return False
+    spk = str(d.get("speaker") or "").strip().lower()
+    lst = str(d.get("listener") or "").strip().lower()
+    if spk.startswith(("sntb_voice_", "voix_")) or lst.startswith(("sntb_voice_", "voix_")):
+        return False
     et = str(etype or "").strip().lower()
     if et in RELAYABLE_DIALOGUE_EVENT_TYPES or et.startswith("dialogue_player_"):
         return True
@@ -1156,6 +1178,9 @@ def format_item_transfer_notification(etype: str, raw_data: str) -> str:
     return f"[Échange] {txt}"
 
 
+DB_STATUS = {"connected": False, "db_name": "", "events": 0, "error": ""}
+
+
 def db_watcher_loop(state: CoopState, stop_event: threading.Event):
     cfg = state.cfg
     local_player = cfg["player_name"]
@@ -1170,9 +1195,11 @@ def db_watcher_loop(state: CoopState, stop_event: threading.Event):
     while not stop_event.is_set():
         try:
             db = find_latest_db(cfg)
-            if not db and not warned_no_db:
-                warned_no_db = True
-                print(f"[WATCHER ATTENTION] Aucune base SkyrimNet-*.db trouvee dans '{cfg.get('skyrimnet_overwrite_dir', '')}' ! Verifie le dossier overwrite MO2 dans Configuration.")
+            if not db:
+                DB_STATUS.update({"connected": False, "db_name": "", "error": "Aucune base SkyrimNet-*.db"})
+                if not warned_no_db:
+                    warned_no_db = True
+                    print(f"[WATCHER ATTENTION] Aucune base SkyrimNet-*.db trouvee dans '{cfg.get('skyrimnet_overwrite_dir', '')}' ! Verifie le dossier overwrite MO2 dans Configuration.")
             if db:
                 warned_no_db = False
                 if db != last_db:
@@ -1189,6 +1216,7 @@ def db_watcher_loop(state: CoopState, stop_event: threading.Event):
                     except Exception:
                         last_diary_id = 0
                     con.close()
+                    DB_STATUS.update({"connected": True, "db_name": os.path.basename(db), "events": int(last_id), "error": ""})
                     print(f"[WATCHER] Base SQLite connectee: {os.path.basename(db)} (events={last_id}, mem={last_mem_id}, diary={last_diary_id})")
                 else:
                     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
@@ -1250,33 +1278,47 @@ def db_watcher_loop(state: CoopState, stop_event: threading.Event):
                                 npc_name = resolve_heard_npc_name(speaker, listener, live_local, cfg)
                                 print(f"[LOCAL -> SALON] {speaker} -> {listener}: {text}")
                                 call_sntb_async(cfg, "UpdateSharedHistory", [state.format_history_block()])
-                                wav_b64 = None
-                                if speaker != live_local:
-                                    wav_path = find_latest_tts_wav(cfg, last_audio_ts)
-                                    if wav_path:
-                                        last_audio_ts = os.path.getmtime(wav_path)
-                                        with open(wav_path, "rb") as wf:
-                                            wav_b64 = base64.b64encode(wf.read()).decode("ascii")
+                                # Priorite 100% texte par defaut : pas d'envoi .wav lourd sur le reseau sauf si send_network_audio=true
+                                if bool(cfg.get("send_network_audio", False)):
+                                    wav_b64 = None
+                                    if speaker != live_local:
+                                        wav_path = find_latest_tts_wav(cfg, last_audio_ts)
+                                        if wav_path:
+                                            last_audio_ts = os.path.getmtime(wav_path)
+                                            with open(wav_path, "rb") as wf:
+                                                wav_b64 = base64.b64encode(wf.read()).decode("ascii")
 
-                                def _emit_with_tts(_spk=speaker, _lst=listener, _txt=text, _me=live_local, _npc=npc_name, _wb64=wav_b64):
-                                    if not _wb64:
-                                        _wb64 = synthesize_outgoing_wav_b64(cfg, _spk, (_spk == _me), _txt)
-                                    # Ne pre-fige PAS 'audible' cote emetteur : chaque PC recepteur calcule sa propre distance au PNJ !
+                                    def _emit_with_tts(_spk=speaker, _lst=listener, _txt=text, _me=live_local, _npc=npc_name, _wb64=wav_b64):
+                                        if not _wb64:
+                                            _wb64 = synthesize_outgoing_wav_b64(cfg, _spk, (_spk == _me), _txt)
+                                        send_to_peer_async(
+                                            cfg,
+                                            "/sync-dialogue",
+                                            {
+                                                "speaker": _spk,
+                                                "listener": _lst,
+                                                "text": _txt,
+                                                "source_player": _me,
+                                                "player_description": cfg.get("player_description", ""),
+                                                "audio_b64": _wb64,
+                                                "heard_npc": _npc,
+                                            },
+                                        )
+
+                                    threading.Thread(target=_emit_with_tts, daemon=True).start()
+                                else:
                                     send_to_peer_async(
                                         cfg,
                                         "/sync-dialogue",
                                         {
-                                            "speaker": _spk,
-                                            "listener": _lst,
-                                            "text": _txt,
-                                            "source_player": _me,
+                                            "speaker": speaker,
+                                            "listener": listener,
+                                            "text": text,
+                                            "source_player": live_local,
                                             "player_description": cfg.get("player_description", ""),
-                                            "audio_b64": _wb64,
-                                            "heard_npc": _npc,
+                                            "heard_npc": npc_name,
                                         },
                                     )
-
-                                threading.Thread(target=_emit_with_tts, daemon=True).start()
 
                     for mid, actor_name, content, always_inj in mem_rows:
                         last_mem_id = mid
@@ -1348,11 +1390,12 @@ def _mj_cache_put(request_id, result):
 
 def overlay_watcher_loop(state: CoopState, stop_event: threading.Event):
     cfg = state.cfg
-    ov_prompts = os.path.join(cfg["skyrimnet_overwrite_dir"], "overlay", "prompts")
     initialized = False
     while not stop_event.is_set():
         try:
-            if os.path.isdir(ov_prompts):
+            sn_ov = str(cfg.get("skyrimnet_overwrite_dir", "") or "").strip()
+            ov_prompts = os.path.join(sn_ov, "overlay", "prompts") if sn_ov else ""
+            if ov_prompts and os.path.isdir(ov_prompts):
                 for root, _, files in os.walk(ov_prompts):
                     for fn in files:
                         if not fn.lower().endswith((".prompt", ".yaml", ".json", ".txt")):
@@ -1494,6 +1537,16 @@ def is_actor_near(cfg, actor_name, max_dist_m):
         except Exception:
             pass
         return True
+
+    # 0) Priorite directe Skyrim Together : si au moins 1 compagnon humain est present dans notre zone (remote_count > 0),
+    # on affiche toujours les sous-titres sans attendre un appel /nearby-characters susceptible d'expirer en jeu.
+    try:
+        pstate = read_live_papyrus_state(cfg)
+        if isinstance(pstate, dict) and isinstance(pstate.get("int"), dict):
+            if int(pstate["int"].get("remote_count", 0) or 0) > 0:
+                return True
+    except Exception:
+        pass
 
     # 1) Distance reelle du PNJ autour du joueur local via l'API SkyrimNet (compat 1.4.2 + fallback 1.3.1)
     chars = fetch_skyrimnet_nearby_characters(cfg.get("skyrimnet_url", ""), timeout=1.5)
@@ -2553,6 +2606,7 @@ def make_handler(state: CoopState):
                         "sync_mode": state.cfg.get("sync_mode", "option_a"),
                         "transport_mode": "relay" if is_relay_mode(state.cfg) else "p2p",
                         "relay_status": dict(RELAY_STATUS),
+                        "db_status": dict(DB_STATUS),
                         "speak_remote_text": bool(state.cfg.get("play_remote_audio", True)),
                         "hear_distance_m": get_hear_distance_m(state.cfg),
                         "remote_count": read_live_papyrus_state(state.cfg).get("int", {}).get("remote_count", 0),
@@ -2629,18 +2683,16 @@ def make_handler(state: CoopState):
                     call_sntb_async(state.cfg, "UpdateSharedHistory", [state.format_history_block()])
                     if audible:
                         print(f"[PEER -> LOCAL] {speaker} -> {listener}: {text}")
+                        push_coop_subtitle(state.cfg, speaker, listener, text, kind="dialogue")
                         if speaker == src_p:
                             call_sntb_async(state.cfg, "SyncRemotePlayerSpeech", [src_p, listener, text, False])
                         else:
                             call_sntb_async(state.cfg, "RelayNpcReply", [speaker, listener, text])
-                        if state.cfg.get("play_remote_audio", True):
-                            if data.get("audio_b64"):
-                                try:
-                                    play_wav_bytes_async(base64.b64decode(data["audio_b64"]))
-                                except Exception:
-                                    play_pockettts_for_speaker_async(state.cfg, speaker, text)
-                            else:
-                                play_pockettts_for_speaker_async(state.cfg, speaker, text)
+                        if state.cfg.get("play_remote_audio", True) and data.get("audio_b64"):
+                            try:
+                                play_wav_bytes_async(base64.b64decode(data["audio_b64"]))
+                            except Exception:
+                                pass
                     else:
                         print(f"[PEER -> LOCAL] (hors de portee -> memoire seule) {speaker} -> {listener}: {text}")
                 self._send_json(200, {"ok": True, "added": added, "audible": locals().get("audible")})
@@ -2941,9 +2993,10 @@ def make_handler(state: CoopState):
                 p2 = str(mentioned[1]) if len(mentioned) > 1 else ""
                 if text:
                     state.add_dialogue("Narrateur MJ", p1 or "Groupe", text, "MJ")
+                    push_coop_subtitle(state.cfg, "Narrateur MJ", p1 or "Groupe", text, kind="mj")
                     call_sntb_async(state.cfg, "UpdateSharedHistory", [state.format_history_block()])
                     call_sntb_async(state.cfg, "NarrateScene", [text, add_to_lore, p1, p2])
-                    if speak_tts and state.cfg.get("play_remote_audio", True):
+                    if speak_tts and bool(state.cfg.get("send_network_audio", False)) and state.cfg.get("play_remote_audio", True):
                         play_narrator_tts_async(state.cfg, text)
                     if not data.get("_forwarded"):
                         send_to_peer_async(state.cfg, "/mj-narrate", {
@@ -2966,6 +3019,7 @@ def make_handler(state: CoopState):
                 is_for_me = bool(tgt_low) and tgt_low in {n for n in (cfg_me, live_me) if n}
                 if text and is_for_me:
                     print(f"[SECRET MJ RECU] Pour {target_player} : {text}")
+                    push_coop_subtitle(state.cfg, "Secret MJ", target_player, text, kind="whisper")
                     call_sntb_async(state.cfg, "ShowHudNotification", [f"[Secret MJ] {text}"])
                 if text and target_player and not data.get("_forwarded"):
                     print(f"[SECRET MJ ENVOYE] -> {target_player} : {text}")
@@ -3139,6 +3193,164 @@ def _generate_dice_sfx_wav(dest_path: str, raw_roll: int, verdict: str):
         wf.setsampwidth(2)
         wf.setframerate(rate)
         wf.writeframes(pcm.tobytes())
+
+
+_SUBTITLE_LOCK = threading.Lock()
+_SUBTITLE_PROC = None
+_SUBTITLE_FILE = os.path.join(BASE_DIR, "subtitles_live.json")
+
+
+def push_coop_subtitle(cfg: dict, speaker: str, listener: str, text: str, kind: str = "dialogue"):
+    """Ajoute un sous-titre JDR multi-lignes (accents complets, sans troncature Skyrim) et ouvre
+    au besoin la fenetre click-through en bas de l'ecran Skyrim."""
+    global _SUBTITLE_PROC
+    if sys.platform != "win32" or not bool(cfg.get("show_coop_subtitles", True)):
+        return
+    clean_txt = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not clean_txt:
+        return
+    if len(clean_txt) > 280:
+        clean_txt = clean_txt[:277] + "..."
+    now = time.time()
+    entry = {
+        "speaker": str(speaker or "?").strip(),
+        "listener": str(listener or "").strip(),
+        "text": clean_txt,
+        "kind": kind,
+        "expires_at": now + 8.5,
+    }
+    with _SUBTITLE_LOCK:
+        items = []
+        if os.path.exists(_SUBTITLE_FILE):
+            try:
+                with open(_SUBTITLE_FILE, "r", encoding="utf-8") as f:
+                    items = json.load(f)
+            except Exception:
+                items = []
+        items = [it for it in (items or []) if isinstance(it, dict) and float(it.get("expires_at", 0)) > now][-2:]
+        items.append(entry)
+        try:
+            tmp = _SUBTITLE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(items, f, ensure_ascii=False)
+            os.replace(tmp, _SUBTITLE_FILE)
+        except Exception:
+            return
+        if _SUBTITLE_PROC is None or _SUBTITLE_PROC.poll() is not None:
+            try:
+                _SUBTITLE_PROC = subprocess.Popen(
+                    _build_self_daemon_cmd("--subtitle-overlay", str(os.getpid())),
+                    cwd=BASE_DIR,
+                    creationflags=0x08000000,
+                )
+            except Exception as e:
+                print(f"[SUBTITLE OVERLAY ERR] {e}")
+
+
+def run_subtitle_overlay_window(parent_pid: int = 0, auto_close_ms: int = 0):
+    """Affiche les sous-titres Coop en bas de l'ecran Skyrim (100% click-through, sans voler le focus)."""
+    import tkinter as tk
+
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
+    CHROMA = "#010203"
+    W, H = 780, 175
+    root = tk.Tk()
+    root.overrideredirect(True)
+    root.configure(bg=CHROMA)
+    root.wm_attributes("-topmost", True)
+    root.wm_attributes("-transparentcolor", CHROMA)
+
+    sw = root.winfo_screenwidth()
+    sh = root.winfo_screenheight()
+    root.geometry(f"{W}x{H}+{(sw - W) // 2}+{max(40, sh - H - 52)}")
+    root.update_idletasks()
+
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetParent(root.winfo_id()) or root.winfo_id()
+        get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+        set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+        ex = get_long(hwnd, -20)
+        set_long(hwnd, -20, ex | 0x00080000 | 0x00000020 | 0x00000080 | 0x08000000)
+        user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040)
+    except Exception:
+        pass
+
+    box = tk.Frame(root, bg="#0b1120", highlightbackground="#334155", highlightthickness=1, padx=14, pady=8)
+    lbls = []
+    for _ in range(3):
+        lb = tk.Label(box, text="", bg="#0b1120", fg="#f8fafc", font=("Segoe UI", 11, "bold"), justify="left", anchor="w", wraplength=W - 44)
+        lb.pack(fill="x", pady=2)
+        lbls.append(lb)
+
+    last_sig = None
+
+    def _is_parent_alive() -> bool:
+        if not parent_pid or sys.platform != "win32":
+            return True
+        try:
+            h = ctypes.windll.kernel32.OpenProcess(0x1000, False, parent_pid)
+            if not h:
+                return False
+            code = ctypes.c_ulong(0)
+            ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+            ctypes.windll.kernel32.CloseHandle(h)
+            return code.value == 259  # STILL_ACTIVE
+        except Exception:
+            return True
+
+    def _tick():
+        nonlocal last_sig
+        if not _is_parent_alive():
+            root.destroy()
+            return
+        now = time.time()
+        active = []
+        if os.path.exists(_SUBTITLE_FILE):
+            try:
+                with open(_SUBTITLE_FILE, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                active = [it for it in (raw or []) if isinstance(it, dict) and float(it.get("expires_at", 0)) > now][-3:]
+            except Exception:
+                active = []
+
+        sig = json.dumps(active, ensure_ascii=False)
+        if sig != last_sig:
+            last_sig = sig
+            if not active:
+                box.pack_forget()
+            else:
+                if not box.winfo_ismapped():
+                    box.pack(side="bottom", fill="x")
+                for idx, lb in enumerate(lbls):
+                    if idx < len(active):
+                        it = active[idx]
+                        spk = it.get("speaker", "?")
+                        lst = it.get("listener", "")
+                        txt = it.get("text", "")
+                        knd = it.get("kind", "dialogue")
+                        col = "#fbbf24" if knd in ("mj", "whisper") else ("#93c5fd" if lst and spk != "Narrateur MJ" else "#6ee7b7")
+                        prefix = f"[{spk} → {lst}] " if lst and knd == "dialogue" else f"[{spk}] "
+                        lb.configure(text=prefix + txt, fg=col)
+                        lb.pack(fill="x", pady=2)
+                    else:
+                        lb.pack_forget()
+                try:
+                    user32 = ctypes.windll.user32
+                    hwnd = user32.GetParent(root.winfo_id()) or root.winfo_id()
+                    user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040)
+                except Exception:
+                    pass
+        root.after(180, _tick)
+
+    if auto_close_ms > 0:
+        root.after(auto_close_ms, root.destroy)
+    _tick()
+    root.mainloop()
 
 
 def spawn_dice_overlay_async(cfg: dict, roll_info: dict):
@@ -4222,8 +4434,8 @@ def main():
         t3 = threading.Thread(target=relay_poll_loop, args=(state, stop_event), daemon=True)
         t3.start()
     else:
-        # En P2P, diffuse automatiquement notre voix custom aux amis 2s apres le demarrage
-        threading.Timer(2.0, lambda: broadcast_my_voice_async(state.cfg)).start()
+        if bool(state.cfg.get("send_network_audio", False)):
+            threading.Timer(2.0, lambda: broadcast_my_voice_async(state.cfg)).start()
 
     print(f"[READY] SkyrimNet Together Bridge actif sur http://127.0.0.1:{cfg.get('listen_port', 8765)}")
     try:
@@ -4234,6 +4446,11 @@ def main():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--subtitle-overlay":
+        p_pid = int(sys.argv[2]) if len(sys.argv) >= 3 and sys.argv[2].isdigit() else 0
+        auto_ms = int(sys.argv[4]) if len(sys.argv) >= 5 and sys.argv[3] == "--auto-close-ms" else 0
+        run_subtitle_overlay_window(parent_pid=p_pid, auto_close_ms=auto_ms)
+        sys.exit(0)
     if len(sys.argv) >= 3 and sys.argv[1] == "--dice-overlay":
         run_dice_overlay_window(sys.argv[2], mute_sfx=("--mute" in sys.argv[3:]))
         sys.exit(0)

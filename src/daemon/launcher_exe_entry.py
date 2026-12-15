@@ -71,6 +71,11 @@ def _run_daemon_cli(args: list):
         except Exception as e:
             print(f"[EXE FALLBACK] Erreur bridge_daemon.py externe ({e}), utilisation du module embarque.")
 
+    if len(args) >= 1 and args[0] == "--subtitle-overlay":
+        p_pid = int(args[1]) if len(args) >= 2 and args[1].isdigit() else 0
+        auto_ms = int(args[3]) if len(args) >= 4 and args[2] == "--auto-close-ms" else 0
+        _bundled_daemon.run_subtitle_overlay_window(parent_pid=p_pid, auto_close_ms=auto_ms)
+        return
     if len(args) >= 2 and args[0] == "--dice-overlay":
         _bundled_daemon.run_dice_overlay_window(args[1], mute_sfx=("--mute" in args[2:]))
         return
@@ -115,7 +120,7 @@ def main():
     if args and args[0] == "--daemon":
         _run_daemon_cli(args[1:])
         return
-    if args and args[0] in ("--dice-overlay", "--dice-dialog", "--mj-dialog"):
+    if args and args[0] in ("--dice-overlay", "--dice-dialog", "--mj-dialog", "--subtitle-overlay"):
         _run_daemon_cli(args)
         return
     _run_gui()

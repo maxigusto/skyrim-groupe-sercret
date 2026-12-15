@@ -2674,6 +2674,9 @@ class CoopLauncherApp:
             v_names = sorted({v.get("player") or k for k, v in fvoices.items()})
             v_str = ", ".join(v_names) if v_names else "Aucune reçue pour l'instant"
 
+            db_st = status_data.get("db_status") or {}
+            db_txt = f"✅ {db_st.get('db_name')}" if db_st.get("connected") else "❌ Introuvable (vérifier dossier Overwrite MO2 !)"
+
             if tmode == "relay":
                 room_nm = rstat.get("room") or self.cfg.get("relay_room", "salon")
                 if rstat.get("connected"):
@@ -2683,7 +2686,7 @@ class CoopLauncherApp:
                     net_txt = (
                         f"Mode   : Serveur V2 — Salon « {room_nm} » (connecté)\n"
                         f"Membres: {', '.join(m_unique) if m_unique else status_data.get('player', 'Moi')}\n"
-                        f"Voix   : {v_str}  |  Écoute : {status_data.get('hear_distance_m', 20):g} m"
+                        f"SQLite : {db_txt}  |  Écoute : {status_data.get('hear_distance_m', 20):g} m"
                     )
                 else:
                     err = rstat.get("last_error") or "connexion / réveil en cours..."
