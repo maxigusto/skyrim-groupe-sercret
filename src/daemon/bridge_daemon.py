@@ -3265,7 +3265,7 @@ def push_coop_subtitle(cfg: dict, speaker: str, listener: str, text: str, kind: 
 
 
 def run_subtitle_overlay_window(parent_pid: int = 0, auto_close_ms: int = 0):
-    """Affiche les sous-titres Coop en bas de l'ecran Skyrim (100% click-through, sans voler le focus)."""
+    """Affiche les sous-titres Coop centres dans la zone centrale-basse de Skyrim (100% click-through, sans voler le focus)."""
     import tkinter as tk
 
     try:
@@ -3274,16 +3274,34 @@ def run_subtitle_overlay_window(parent_pid: int = 0, auto_close_ms: int = 0):
         pass
 
     CHROMA = "#010203"
-    W, H = 780, 175
+    W, H = 820, 185
     root = tk.Tk()
     root.overrideredirect(True)
     root.configure(bg=CHROMA)
     root.wm_attributes("-topmost", True)
     root.wm_attributes("-transparentcolor", CHROMA)
 
-    sw = root.winfo_screenwidth()
-    sh = root.winfo_screenheight()
-    root.geometry(f"{W}x{H}+{(sw - W) // 2}+{max(40, sh - H - 52)}")
+    def _compute_overlay_xy():
+        rx, ry, rw, rh = 0, 0, root.winfo_screenwidth(), root.winfo_screenheight()
+        if sys.platform == "win32":
+            try:
+                user32 = ctypes.windll.user32
+                fg = user32.GetForegroundWindow()
+                if fg and _is_skyrim_foreground():
+                    rc = ctypes.wintypes.RECT()
+                    if user32.GetWindowRect(fg, ctypes.byref(rc)):
+                        fw, fh = rc.right - rc.left, rc.bottom - rc.top
+                        if fw >= 640 and fh >= 480:
+                            rx, ry, rw, rh = rc.left, rc.top, fw, fh
+            except Exception:
+                pass
+        # Centre horizontalement, et place vers le centre de l'ecran (~66% de hauteur, juste sous le viseur)
+        px = rx + (rw - W) // 2
+        py = ry + max(40, int(rh * 0.66) - (H // 2))
+        return px, py
+
+    pos_x, pos_y = _compute_overlay_xy()
+    root.geometry(f"{W}x{H}+{pos_x}+{pos_y}")
     root.update_idletasks()
 
     try:
@@ -3297,14 +3315,18 @@ def run_subtitle_overlay_window(parent_pid: int = 0, auto_close_ms: int = 0):
     except Exception:
         pass
 
-    box = tk.Frame(root, bg="#0b1120", highlightbackground="#334155", highlightthickness=1, padx=14, pady=8)
+    box = tk.Frame(root, bg="#0b1120", highlightbackground="#3b82f6", highlightthickness=1, padx=18, pady=10)
     lbls = []
     for _ in range(3):
-        lb = tk.Label(box, text="", bg="#0b1120", fg="#f8fafc", font=("Segoe UI", 11, "bold"), justify="left", anchor="w", wraplength=W - 44)
-        lb.pack(fill="x", pady=2)
+        lb = tk.Label(
+            box, text="", bg="#0b1120", fg="#f8fafc",
+            font=("Segoe UI", 12, "bold"), justify="center", anchor="center", wraplength=W - 56,
+        )
+        lb.pack(pady=2)
         lbls.append(lb)
 
     last_sig = None
+    last_xy = (pos_x, pos_y)
 
     def _is_parent_alive() -> bool:
         if not parent_pid or sys.platform != "win32":
@@ -3321,7 +3343,7 @@ def run_subtitle_overlay_window(parent_pid: int = 0, auto_close_ms: int = 0):
             return True
 
     def _tick():
-        nonlocal last_sig
+        nonlocal last_sig, last_xy
         if not _is_parent_alive():
             root.destroy()
             return
@@ -3335,6 +3357,12 @@ def run_subtitle_overlay_window(parent_pid: int = 0, auto_close_ms: int = 0):
             except Exception:
                 active = []
 
+        if active:
+            new_xy = _compute_overlay_xy()
+            if new_xy != last_xy:
+                last_xy = new_xy
+                root.geometry(f"{W}x{H}+{new_xy[0]}+{new_xy[1]}")
+
         sig = json.dumps(active, ensure_ascii=False)
         if sig != last_sig:
             last_sig = sig
@@ -3342,7 +3370,7 @@ def run_subtitle_overlay_window(parent_pid: int = 0, auto_close_ms: int = 0):
                 box.pack_forget()
             else:
                 if not box.winfo_ismapped():
-                    box.pack(side="bottom", fill="x")
+                    box.pack(expand=True)
                 for idx, lb in enumerate(lbls):
                     if idx < len(active):
                         it = active[idx]
@@ -3353,7 +3381,7 @@ def run_subtitle_overlay_window(parent_pid: int = 0, auto_close_ms: int = 0):
                         col = "#fbbf24" if knd in ("mj", "whisper") else ("#93c5fd" if lst and spk != "Narrateur MJ" else "#6ee7b7")
                         prefix = f"[{spk} → {lst}] " if lst and knd == "dialogue" else f"[{spk}] "
                         lb.configure(text=prefix + txt, fg=col)
-                        lb.pack(fill="x", pady=2)
+                        lb.pack(pady=2)
                     else:
                         lb.pack_forget()
                 try:
