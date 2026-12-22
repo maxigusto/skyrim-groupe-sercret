@@ -3226,15 +3226,17 @@ def push_coop_subtitle(cfg: dict, speaker: str, listener: str, text: str, kind: 
     clean_txt = re.sub(r"\s+", " ", str(text or "")).strip()
     if not clean_txt:
         return
-    if len(clean_txt) > 280:
-        clean_txt = clean_txt[:277] + "..."
+    if len(clean_txt) > 340:
+        clean_txt = clean_txt[:337] + "..."
     now = time.time()
+    base_dur = float(cfg.get("coop_subtitle_seconds", 0) or 0)
+    dur_s = base_dur if base_dur > 0 else min(26.0, max(16.5, 12.5 + len(clean_txt) * 0.06))
     entry = {
         "speaker": str(speaker or "?").strip(),
         "listener": str(listener or "").strip(),
         "text": clean_txt,
         "kind": kind,
-        "expires_at": now + 8.5,
+        "expires_at": now + dur_s,
     }
     with _SUBTITLE_LOCK:
         items = []
@@ -3274,7 +3276,7 @@ def run_subtitle_overlay_window(parent_pid: int = 0, auto_close_ms: int = 0):
         pass
 
     CHROMA = "#010203"
-    W, H = 820, 185
+    W, H = 820, 225
     root = tk.Tk()
     root.overrideredirect(True)
     root.configure(bg=CHROMA)
