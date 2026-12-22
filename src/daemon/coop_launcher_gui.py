@@ -2769,8 +2769,37 @@ def _ensure_admin_for_skyrim_uipi():
         pass
 
 
+_SINGLE_INSTANCE_MUTEX = None
+
+
+def _acquire_single_gui_mutex() -> bool:
+    """Empeche l'ouverture accidentelle de 2 fenetres du Lanceur Coop en meme temps sous Windows."""
+    global _SINGLE_INSTANCE_MUTEX
+    if sys.platform != "win32":
+        return True
+    try:
+        kernel32 = ctypes.windll.kernel32
+        h = kernel32.CreateMutexW(None, False, "Local\\SkyrimNetCoopLauncherGUI_SingleInstance")
+        if h and kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            return False
+        _SINGLE_INSTANCE_MUTEX = h
+    except Exception:
+        pass
+    return True
+
+
 if __name__ == "__main__":
+    # Garde-fou retrocompatibilite : si un ancien .exe appelle coop_launcher_gui.py avec un flag d'overlay/daemon,
+    # on redirige vers bridge_daemon.py au lieu d'ouvrir une 2e fenetre du lanceur !
+    if len(sys.argv) >= 2 and sys.argv[1] in ("--daemon", "--subtitle-overlay", "--dice-overlay", "--dice-dialog", "--mj-dialog"):
+        import runpy as _runpy
+        if sys.argv[1] == "--daemon":
+            sys.argv = [sys.argv[0], *sys.argv[2:]]
+        _runpy.run_path(DAEMON_SCRIPT, run_name="__main__")
+        sys.exit(0)
     _ensure_admin_for_skyrim_uipi()
+    if not _acquire_single_gui_mutex():
+        sys.exit(0)
     root = tk.Tk()
     app = CoopLauncherApp(root)
     try:

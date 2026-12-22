@@ -47,10 +47,10 @@ STATE_PATH = os.path.join(BASE_DIR, "coop_state.json")
 
 
 def _build_self_daemon_cmd(*extra_args) -> list:
-    """Construit la commande pour lancer un sous-processus (overlay d20, popup Shift+G / Shift+H),
-    compatible a la fois en mode script Python (.py) et en executable unique (.exe PyInstaller)."""
+    """Construit la commande pour lancer un sous-processus (overlay d20, sous-titres, popup Shift+G / Shift+H),
+    compatible a la fois en mode script Python (.py) et en executable unique (.exe PyInstaller, meme ancien via --daemon)."""
     if getattr(sys, "frozen", False):
-        return [sys.executable, *extra_args]
+        return [sys.executable, "--daemon", *extra_args]
     py_exe = sys.executable
     pyw = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
     runner = pyw if os.path.isfile(pyw) else py_exe
@@ -587,8 +587,18 @@ class CoopState:
 
     def add_dialogue(self, speaker, listener, text, source_player, event_id=None):
         eid = str(event_id or "").strip()
-        h = f"{speaker}|{listener}|{text[:80]}"
+        h = f"{speaker}|{listener}|{text[:120]}"
+        echo_sig = f"{str(speaker or '').strip().lower()}|{str(text or '').strip()}"
+        now_ts = time.time()
         with self.lock:
+            echo_map = getattr(self, "_recent_echo_ts", None)
+            if echo_map is None:
+                echo_map = {}
+                self._recent_echo_ts = echo_map
+            if len(echo_map) > 300:
+                cutoff = now_ts - 30.0
+                self._recent_echo_ts = {k: v for k, v in echo_map.items() if v >= cutoff}
+                echo_map = self._recent_echo_ts
             if eid:
                 if eid in self.seen_event_set:
                     return False
@@ -597,12 +607,19 @@ class CoopState:
                 if len(self.seen_event_ids) > 500:
                     dropped = self.seen_event_ids.pop(0)
                     self.seen_event_set.discard(dropped)
+                self.seen_hashes.add(h)
             else:
                 if h in self.seen_hashes:
+                    return False
+                # Anti-echo SQLite : RelayNpcReply injecte la replique distante dans SkyrimNet (listener=joueur local),
+                # ce qui re-ecrit la meme phrase dans SQLite ~0.5s plus tard. On bloque ce rebond pendant 12s.
+                if echo_sig and (now_ts - echo_map.get(echo_sig, 0.0)) < 12.0:
                     return False
                 self.seen_hashes.add(h)
                 if len(self.seen_hashes) > 400:
                     self.seen_hashes.clear()
+            if echo_sig:
+                echo_map[echo_sig] = now_ts
             self.shared_history.append(
                 {
                     "ts": datetime.now().strftime("%H:%M:%S"),

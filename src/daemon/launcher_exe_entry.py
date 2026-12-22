@@ -105,6 +105,8 @@ def _run_gui():
             pass
 
     _bundled_gui._ensure_admin_for_skyrim_uipi()
+    if hasattr(_bundled_gui, "_acquire_single_gui_mutex") and not _bundled_gui._acquire_single_gui_mutex():
+        sys.exit(0)
     root = tk.Tk()
     app = _bundled_gui.CoopLauncherApp(root)
     try:
