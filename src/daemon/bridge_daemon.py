@@ -1198,6 +1198,43 @@ def format_item_transfer_notification(etype: str, raw_data: str) -> str:
 DB_STATUS = {"connected": False, "db_name": "", "events": 0, "error": ""}
 
 
+def purge_legacy_voice_virtual_entities(cfg: dict):
+    """Desactive et supprime les anciens VirtualNPC 'sntb_voice_*' / 'Voix_*' qui polluaient le menu F1 de SkyrimNet."""
+    sn_url = str(cfg.get("skyrimnet_url", "http://127.0.0.1:8080") or "http://127.0.0.1:8080").rstrip("/")
+    try:
+        with urllib.request.urlopen(f"{sn_url}/virtual-entities?api=list", timeout=2.5) as r:
+            data = json.loads(r.read().decode("utf-8", errors="ignore"))
+        entities = data.get("entities") if isinstance(data, dict) else []
+        for ent in entities or []:
+            if not isinstance(ent, dict) or ent.get("fixed"):
+                continue
+            ename = str(ent.get("entityName") or "").strip()
+            dname = str(ent.get("displayName") or "").strip()
+            if ename.lower().startswith(("sntb_voice_", "voix_")) or dname.lower().startswith(("sntb_voice_", "voix_")):
+                try:
+                    req_dis = urllib.request.Request(
+                        f"{sn_url}/virtual-entities?api=set-enabled",
+                        data=json.dumps({"entityName": ename, "enabled": False}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    urllib.request.urlopen(req_dis, timeout=2.0).read()
+                except Exception:
+                    pass
+                try:
+                    qname = urllib.parse.quote(ename, safe="")
+                    req_del = urllib.request.Request(
+                        f"{sn_url}/virtual-entities?api=delete&name={qname}",
+                        method="DELETE",
+                    )
+                    urllib.request.urlopen(req_del, timeout=2.0).read()
+                    print(f"[CLEAN F1] VirtualNPC supprime du menu F1 : {ename} ({dname})")
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
 def db_watcher_loop(state: CoopState, stop_event: threading.Event):
     cfg = state.cfg
     local_player = cfg["player_name"]
@@ -1235,6 +1272,7 @@ def db_watcher_loop(state: CoopState, stop_event: threading.Event):
                     con.close()
                     DB_STATUS.update({"connected": True, "db_name": os.path.basename(db), "events": int(last_id), "error": ""})
                     print(f"[WATCHER] Base SQLite connectee: {os.path.basename(db)} (events={last_id}, mem={last_mem_id}, diary={last_diary_id})")
+                    threading.Thread(target=purge_legacy_voice_virtual_entities, args=(cfg,), daemon=True).start()
                 else:
                     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
                     cur = con.cursor()
@@ -1949,7 +1987,6 @@ def apply_friend_voice_locally(cfg, names: list, kind: str, voice_id: str = "", 
             }
             for nm in clean_names:
                 mapping[nm.lower()] = entry
-                call_sntb_async(cfg, "RegisterFriendVoice", [nm, sn_v_id])
             save_friend_voices(mapping)
             print(f"[VOIX CUSTOM] Voix WAV clonee recue pour {clean_names} -> {local_wav}")
             return True
@@ -1958,7 +1995,6 @@ def apply_friend_voice_locally(cfg, names: list, kind: str, voice_id: str = "", 
             entry = {"player": primary, "kind": "preset", "voice_id": voice_id.strip()}
             for nm in clean_names:
                 mapping[nm.lower()] = entry
-                call_sntb_async(cfg, "RegisterFriendVoice", [nm, voice_id.strip()])
             save_friend_voices(mapping)
             print(f"[VOIX CUSTOM] Voix Skyrim '{voice_id}' enregistree pour {clean_names}")
             return True
@@ -2190,33 +2226,28 @@ def synthesize_custom_voice_profile(cfg, profile: dict, speaker_name: str, text:
             except Exception as e:
                 print(f"[POCKETTTS CUSTOM WAV] Fallback VirtualNPC ({e})")
 
-    # B) Preset Skyrim (ou fallback WAV dans SkyrimNet/voices/) via VirtualNPC
-    vid = profile.get("voice_id", "")
+    # B) Preset Skyrim direct via /voice-samples?api=test-tts (0 VirtualNPC -> ne pollue jamais le menu F1 !)
+    vid = str(profile.get("voice_id", "") or "").strip()
     if vid:
-        pstate = read_live_papyrus_state(cfg)
-        vuuid = pstate.get("string", {}).get(f"vvoice_{speaker_name}", "")
-        if not vuuid:
-            call_sntb_quest(cfg, "RegisterFriendVoice", [speaker_name, vid])
-            time.sleep(0.15)
-            vuuid = read_live_papyrus_state(cfg).get("string", {}).get(f"vvoice_{speaker_name}", "")
-        if not vuuid:
-            vuuid = resolve_actor_uuid_for_tts(cfg, f"sntb_voice_{speaker_name}") or resolve_actor_uuid_for_tts(cfg, f"Voix_{speaker_name}")
-        if vuuid:
-            for uv in ([vuuid, "0x" + vuuid] if not str(vuuid).lower().startswith("0x") else [vuuid]):
-                try:
-                    req2 = urllib.request.Request(
-                        f"{sn_url}/config?api=test-tts",
-                        data=json.dumps({"text": spoken, "actorUUID": uv}).encode("utf-8"),
-                        headers={"Content-Type": "application/json"},
-                        method="POST",
-                    )
-                    with urllib.request.urlopen(req2, timeout=10) as resp2:
-                        res = json.loads(resp2.read().decode("utf-8", errors="ignore"))
-                    if res.get("audio_id") and _stream_and_play_audio_id(sn_url, res["audio_id"], True):
-                        print(f"[POCKETTTS PRESET] '{speaker_name}' lu avec VirtualNPC {vid} ({uv})")
-                        return True
-                except Exception:
-                    continue
+        body2 = json.dumps({
+            "voice_type_id": vid.lower(),
+            "sample_path": "",
+            "test_text": spoken,
+        }).encode("utf-8")
+        try:
+            req2 = urllib.request.Request(
+                f"{sn_url}/voice-samples?api=test-tts&format=asset_id",
+                data=body2,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req2, timeout=12) as resp2:
+                res2 = json.loads(resp2.read().decode("utf-8", errors="ignore"))
+            if res2.get("audio_id") and _stream_and_play_audio_id(sn_url, res2["audio_id"], True):
+                print(f"[POCKETTTS PRESET] '{speaker_name}' lu avec preset {vid}")
+                return True
+        except Exception:
+            pass
     return False
 
 
