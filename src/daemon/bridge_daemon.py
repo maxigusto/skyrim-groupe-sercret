@@ -3348,15 +3348,10 @@ def run_subtitle_overlay_window(parent_pid: int = 0, auto_close_ms: int = 0):
     except Exception:
         pass
 
-    box = tk.Frame(root, bg="#0b1120", highlightbackground="#3b82f6", highlightthickness=1, padx=18, pady=10)
-    lbls = []
-    for _ in range(3):
-        lb = tk.Label(
-            box, text="", bg="#0b1120", fg="#f8fafc",
-            font=("Segoe UI", 12, "bold"), justify="center", anchor="center", wraplength=W - 56,
-        )
-        lb.pack(pady=2)
-        lbls.append(lb)
+    cv = tk.Canvas(root, width=W, height=H, bg=CHROMA, highlightthickness=0, bd=0)
+    cv.pack(fill="both", expand=True)
+    sub_font = ("Segoe UI", 13, "bold")
+    shadow_col = "#080b10"
 
     last_sig = None
     last_xy = (pos_x, pos_y)
@@ -3399,24 +3394,37 @@ def run_subtitle_overlay_window(parent_pid: int = 0, auto_close_ms: int = 0):
         sig = json.dumps(active, ensure_ascii=False)
         if sig != last_sig:
             last_sig = sig
-            if not active:
-                box.pack_forget()
-            else:
-                if not box.winfo_ismapped():
-                    box.pack(expand=True)
-                for idx, lb in enumerate(lbls):
-                    if idx < len(active):
-                        it = active[idx]
-                        spk = it.get("speaker", "?")
-                        lst = it.get("listener", "")
-                        txt = it.get("text", "")
-                        knd = it.get("kind", "dialogue")
-                        col = "#fbbf24" if knd in ("mj", "whisper") else ("#93c5fd" if lst and spk != "Narrateur MJ" else "#6ee7b7")
-                        prefix = f"[{spk} → {lst}] " if lst and knd == "dialogue" else f"[{spk}] "
-                        lb.configure(text=prefix + txt, fg=col)
-                        lb.pack(pady=2)
-                    else:
-                        lb.pack_forget()
+            cv.delete("all")
+            if active:
+                cur_y = 0
+                cx = W // 2
+                max_tw = W - 48
+                for it in active:
+                    spk = it.get("speaker", "?")
+                    lst = it.get("listener", "")
+                    txt = it.get("text", "")
+                    knd = it.get("kind", "dialogue")
+                    col = "#fbbf24" if knd in ("mj", "whisper") else ("#93c5fd" if lst and spk != "Narrateur MJ" else "#6ee7b7")
+                    prefix = f"[{spk} → {lst}] " if lst and knd == "dialogue" else f"[{spk}] "
+                    full_line = prefix + txt
+                    # Contour sombre fin pour rester ultra-lisible meme sur la neige blanche, sur fond 100% transparent
+                    sh_ids = []
+                    for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (0, 2)):
+                        sid = cv.create_text(
+                            cx + dx, cur_y + dy, text=full_line, fill=shadow_col,
+                            font=sub_font, width=max_tw, justify="center", anchor="n",
+                        )
+                        sh_ids.append(sid)
+                    mid = cv.create_text(
+                        cx, cur_y, text=full_line, fill=col,
+                        font=sub_font, width=max_tw, justify="center", anchor="n",
+                    )
+                    bb = cv.bbox(mid)
+                    line_h = (bb[3] - bb[1]) if bb else 24
+                    cur_y += line_h + 8
+                total_h = max(1, cur_y - 8)
+                offset_y = max(4, (H - total_h) // 2)
+                cv.move("all", 0, offset_y)
                 try:
                     user32 = ctypes.windll.user32
                     hwnd = user32.GetParent(root.winfo_id()) or root.winfo_id()
