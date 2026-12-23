@@ -2729,13 +2729,19 @@ def make_handler(state: CoopState):
                     # Proximite evaluee 100% sur CE PC recepteur (supporte 2, 3, 4+ joueurs dans des zones differentes)
                     audible, _npc, _d = compute_audibility(state.cfg, speaker, listener, src_p)
                     call_sntb_async(state.cfg, "UpdateSharedHistory", [state.format_history_block()])
+                    mem_npc = _npc if (_npc and _norm_name(_npc) not in ("proximite", "groupe", "tous") and not is_known_human_name(state.cfg, _npc)) else ""
                     if audible:
                         print(f"[PEER -> LOCAL] {speaker} -> {listener}: {text}")
                         push_coop_subtitle(state.cfg, speaker, listener, text, kind="dialogue")
-                        if speaker == src_p:
-                            call_sntb_async(state.cfg, "SyncRemotePlayerSpeech", [src_p, listener, text, False])
-                        else:
-                            call_sntb_async(state.cfg, "RelayNpcReply", [speaker, listener, text])
+                        rc_now = int((read_live_papyrus_state(state.cfg).get("int") or {}).get("remote_count", 0) or 0)
+                        if rc_now > 0:
+                            if speaker == src_p:
+                                call_sntb_async(state.cfg, "SyncRemotePlayerSpeech", [src_p, listener, text, False])
+                            else:
+                                call_sntb_async(state.cfg, "RelayNpcReply", [speaker, listener, text])
+                        elif mem_npc:
+                            # Fallback si l'avatar Skyrim Together n'est pas encore detecte par Papyrus (remote_count=0)
+                            call_sntb_async(state.cfg, "SyncSharedMemory", [mem_npc, f"{speaker} -> {listener} : \"{text}\"", False])
                         if state.cfg.get("play_remote_audio", True) and data.get("audio_b64"):
                             try:
                                 play_wav_bytes_async(base64.b64decode(data["audio_b64"]))
@@ -2743,6 +2749,9 @@ def make_handler(state: CoopState):
                                 pass
                     else:
                         print(f"[PEER -> LOCAL] (hors de portee -> memoire seule) {speaker} -> {listener}: {text}")
+                        if mem_npc:
+                            # Silence total a l'ecran de l'ami eloigne (0 spoil), mais le PNJ lui-meme s'en souvient immediatement !
+                            call_sntb_async(state.cfg, "SyncSharedMemory", [mem_npc, f"{speaker} -> {listener} : \"{text}\"", False])
                 self._send_json(200, {"ok": True, "added": added, "audible": locals().get("audible")})
                 return
 
